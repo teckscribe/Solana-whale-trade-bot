@@ -160,6 +160,55 @@ class TestWaveDefense(unittest.TestCase):
                 res = run(decoder.decode_transaction("fake_sig_111111111111111111111111111111", self.whale_1))
                 self.assertIsNone(res, "Decoder should have rejected non-signer transaction provenance")
 
+    def test_decoder_supports_version_1_and_raw_json_rpc_fallback(self):
+        """decoder.py must request max_supported_transaction_version=1 and decode raw jsonParsed v1 fallback."""
+        self.assertGreaterEqual(decoder.MAX_SUPPORTED_TX_VERSION, 1)
+
+        raw_v1_payload = {
+            "version": 1,
+            "blockTime": 1_796_700_000,
+            "meta": {
+                "err": None,
+                "preBalances": [10_000_000_000, 1_000_000],
+                "postBalances": [8_500_000_000, 1_000_000],
+                "preTokenBalances": [],
+                "postTokenBalances": [
+                    {
+                        "owner": self.whale_1,
+                        "mint": self.token,
+                        "uiTokenAmount": {"uiAmount": 250000.0, "uiAmountString": "250000"},
+                    }
+                ],
+            },
+            "transaction": {
+                "message": {
+                    "accountKeys": [
+                        {"pubkey": self.whale_1, "signer": True},
+                        {"pubkey": self.token, "signer": False},
+                    ]
+                }
+            },
+        }
+
+        mock_client = mock.AsyncMock()
+        mock_client.get_transaction.side_effect = RuntimeError("SerdeJSONError: unsupported version 1")
+        with mock.patch("decoder.Signature", None), \
+             mock.patch("decoder.get_rpc_client", mock.AsyncMock(return_value=mock_client)), \
+             mock.patch("decoder._fetch_tx_raw_json_rpc", mock.AsyncMock(return_value=raw_v1_payload)), \
+             mock.patch("decoder.asyncio.sleep", mock.AsyncMock()):
+            res = run(decoder.decode_transaction("v1_sig_11111111111111111111111111111111", self.whale_1))
+
+        self.assertIsNotNone(res)
+        self.assertEqual(res["wallet"], self.whale_1)
+        self.assertEqual(res["block_time"], 1_796_700_000.0)
+        self.assertEqual(res["bought"][0]["mint"], self.token)
+        self.assertAlmostEqual(res["bought"][0]["amount"], 250000.0)
+        self.assertEqual(res["sold"][0]["mint"], decoder.SOL_MINT)
+        self.assertAlmostEqual(res["sold"][0]["amount"], 1.5, places=3)
+        mock_client.get_transaction.assert_awaited_once()
+        _, kwargs = mock_client.get_transaction.await_args
+        self.assertEqual(kwargs.get("max_supported_transaction_version"), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

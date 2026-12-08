@@ -90,7 +90,7 @@ async def extract_whales_from_token(token_address, rpc_client: AsyncClient, max_
                     lambda s=sig_info.signature: rpc_client.get_transaction(
                         s, 
                         encoding="jsonParsed", 
-                        max_supported_transaction_version=0
+                        max_supported_transaction_version=1
                     )
                 )
                 tx_data = tx_resp.value if hasattr(tx_resp, 'value') else tx_resp

@@ -33,10 +33,42 @@ log = logging.getLogger("WhaleDecoder")
 
 RPC_URL = os.getenv("SOLANA_RPC_URL", "https://api.mainnet-beta.solana.com")
 
-from connection_pool import get_rpc_client, create_fallback_rpc_client, RPC_BUDGET
+from connection_pool import get_rpc_client, create_fallback_rpc_client, get_client, RPC_BUDGET
 
 SOL_MINT = "So11111111111111111111111111111111111111112"
 USDC_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
+MAX_SUPPORTED_TX_VERSION = 1
+
+
+async def _fetch_tx_raw_json_rpc(rpc_url: str, signature_str: str) -> dict | None:
+    """
+    Direct JSON-RPC getTransaction call with maxSupportedTransactionVersion=1.
+    Used as a resilient fallback when solders fails to deserialize v1 transactions
+    on older solana-py/solders installations.
+    """
+    try:
+        client = await get_client()
+        payload = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "getTransaction",
+            "params": [
+                signature_str,
+                {
+                    "encoding": "jsonParsed",
+                    "commitment": "confirmed",
+                    "maxSupportedTransactionVersion": MAX_SUPPORTED_TX_VERSION,
+                },
+            ],
+        }
+        resp = await client.post(rpc_url, json=payload, timeout=10.0)
+        if resp.status_code == 200:
+            body = resp.json()
+            if isinstance(body, dict) and body.get("result"):
+                return body["result"]
+    except Exception as e:
+        log.debug(f"Raw HTTP getTransaction fallback error for {signature_str[:10]}: {e}")
+    return None
 
 # ---------------------------------------------------------------------------
 # Decode Metrics (exposed via web_server /api/stats)
@@ -78,20 +110,28 @@ async def decode_transaction(signature_str: str, whale_wallet: str):
         
         # Retry loop with exponential backoff + jitter
         response = None
+        raw_json_tx = None
         rpc_client = await get_rpc_client()
+        primary_rpc_url = os.getenv("SOLANA_RPC_URL", "https://api.mainnet-beta.solana.com").strip()
         for attempt in range(MAX_RETRIES):
             try:
                 await RPC_BUDGET.acquire(priority="high")
                 response = await rpc_client.get_transaction(
                     sig, 
                     commitment="confirmed",
-                    max_supported_transaction_version=0
+                    max_supported_transaction_version=MAX_SUPPORTED_TX_VERSION
                 )
                 if response and response.value:
                     break
             except Exception as rpc_e:
+                err_str = str(rpc_e)
+                log.debug(f"RPC error on {signature_str[:10]}: {err_str}")
+                # If solders fails to deserialize a v1/versioned payload, fall back to direct jsonParsed RPC
+                if any(k in err_str for k in ("SerdeJSONError", "UnsupportedTransactionVersion", "version", "invalid value", "expected")):
+                    raw_json_tx = await _fetch_tx_raw_json_rpc(primary_rpc_url, signature_str)
+                    if raw_json_tx:
+                        break
                 RPC_BUDGET.observe_error()
-                log.debug(f"RPC error on {signature_str[:10]}: {rpc_e}")
 
             # Exponential backoff: 1.5, 2.25, 3.375, 5.06, 7.59, 11.4, 17.1, 25.6, 30, 30
             delay = min(BASE_BACKOFF ** (attempt + 1), MAX_SINGLE_WAIT)
@@ -101,7 +141,7 @@ async def decode_transaction(signature_str: str, whale_wallet: str):
             await asyncio.sleep(delay)
 
         # Fallback: try the free public Solana RPC as a last resort
-        if not response or not response.value:
+        if (not response or not response.value) and not raw_json_tx:
             log.info(f"Primary RPC exhausted for {signature_str[:10]}. Trying public fallback...")
             _decode_stats["fallback_attempts"] += 1
             fallback_client = None
@@ -111,13 +151,17 @@ async def decode_transaction(signature_str: str, whale_wallet: str):
                 response = await fallback_client.get_transaction(
                     sig,
                     commitment="confirmed",
-                    max_supported_transaction_version=0
+                    max_supported_transaction_version=MAX_SUPPORTED_TX_VERSION
                 )
                 if response and response.value:
                     log.info(f"Fallback RPC succeeded for {signature_str[:10]}")
                     _decode_stats["fallback_success"] += 1
             except Exception as fb_e:
                 log.debug(f"Fallback RPC error for {signature_str[:10]}: {fb_e}")
+                raw_json_tx = await _fetch_tx_raw_json_rpc("https://api.mainnet-beta.solana.com", signature_str)
+                if raw_json_tx:
+                    log.info(f"Fallback HTTP JSON-RPC succeeded for {signature_str[:10]}")
+                    _decode_stats["fallback_success"] += 1
             finally:
                 if fallback_client:
                     try:
@@ -125,83 +169,60 @@ async def decode_transaction(signature_str: str, whale_wallet: str):
                     except Exception:
                         pass
 
-        if not response or not response.value:
+        if (not response or not response.value) and not raw_json_tx:
             _decode_stats["failed_after_retries"] += 1
             log.warning(f"TX {signature_str} failed after {MAX_RETRIES} retries + fallback.")
             return None
         
         _decode_stats["success"] += 1
         decoded_at = time.time()
-            
-        tx = response.value.transaction
-        meta = tx.meta
-        raw_block_time = getattr(response.value, "block_time", None)
-        if raw_block_time is None and isinstance(response.value, dict):
-            raw_block_time = response.value.get("blockTime") or response.value.get("block_time")
-        try:
-            block_time = float(raw_block_time) if raw_block_time is not None else None
-        except (TypeError, ValueError):
-            block_time = None
-        
-        if meta.err is not None:
-            log.info(f"Transaction {signature_str} failed. Ignoring.")
-            return None
-            
-        pre_balances = meta.pre_token_balances
-        post_balances = meta.post_token_balances
-        
+
         changes = {} # mint -> delta amount
-        
-        # Helper to process token balances for our whale wallets
-        def process_balances(balances, is_post=False):
-            for b in balances or []:
-                owner = str(b.owner)
-                if owner == whale_wallet:
-                    mint = str(b.mint)
-                    ui_tok = b.ui_token_amount
-                    raw_val = ui_tok.ui_amount if getattr(ui_tok, "ui_amount", None) is not None else getattr(ui_tok, "ui_amount_string", None)
-                    try:
-                        amount = float(raw_val or 0.0)
-                    except (TypeError, ValueError):
-                        amount = 0.0
-                    if mint not in changes:
-                        changes[mint] = 0.0
-                    changes[mint] += amount if is_post else -amount
-                    
-        process_balances(pre_balances, is_post=False)
-        process_balances(post_balances, is_post=True)
-        
-        # Extract native SOL changes and verify signer provenance for the whale
-        try:
-            msg = getattr(tx.transaction, "message", None)
-            account_keys = getattr(msg, "account_keys", []) if msg else []
+
+        if raw_json_tx is not None:
+            meta = raw_json_tx.get("meta") or {}
+            raw_block_time = raw_json_tx.get("blockTime")
+            try:
+                block_time = float(raw_block_time) if raw_block_time is not None else None
+            except (TypeError, ValueError):
+                block_time = None
+
+            if meta.get("err") is not None:
+                log.info(f"Transaction {signature_str} failed. Ignoring.")
+                return None
+
+            def _process_raw_balances(balances, is_post=False):
+                for b in balances or []:
+                    if b.get("owner") == whale_wallet:
+                        mint = str(b.get("mint") or "")
+                        ui_tok = b.get("uiTokenAmount") or {}
+                        raw_val = ui_tok.get("uiAmount") if ui_tok.get("uiAmount") is not None else ui_tok.get("uiAmountString")
+                        try:
+                            amount = float(raw_val or 0.0)
+                        except (TypeError, ValueError):
+                            amount = 0.0
+                        if mint:
+                            changes[mint] = changes.get(mint, 0.0) + (amount if is_post else -amount)
+
+            _process_raw_balances(meta.get("preTokenBalances"), is_post=False)
+            _process_raw_balances(meta.get("postTokenBalances"), is_post=True)
+
+            msg = (raw_json_tx.get("transaction") or {}).get("message") or {}
+            account_keys = msg.get("accountKeys") or []
             whale_index = -1
-            for i, key in enumerate(account_keys):
-                key_str = str(key.pubkey) if hasattr(key, 'pubkey') else str(key)
+            is_signer = False
+            for i, ak in enumerate(account_keys):
+                key_str = ak.get("pubkey") if isinstance(ak, dict) else str(ak)
                 if key_str == whale_wallet:
                     whale_index = i
+                    if isinstance(ak, dict) and ak.get("signer"):
+                        is_signer = True
                     break
-            
-            # Signer Provenance Check (FOMO Radar defense against third-party router injection/airdrops)
-            is_signer = False
-            if msg is not None and whale_index != -1:
-                if hasattr(msg, "is_signer"):
-                    try:
-                        is_signer = bool(msg.is_signer(whale_index))
-                    except Exception:
-                        pass
-                if not is_signer and hasattr(msg, "header"):
-                    hdr = getattr(msg, "header", None)
-                    num_sigs = getattr(hdr, "num_required_signatures", None)
-                    if isinstance(num_sigs, int) and whale_index < num_sigs:
-                        is_signer = True
-                elif not is_signer and isinstance(msg, dict):
-                    hdr = msg.get("header", {})
-                    num_sigs = hdr.get("numRequiredSignatures", None) if isinstance(hdr, dict) else getattr(hdr, "num_required_signatures", None)
-                    if isinstance(num_sigs, int) and whale_index < num_sigs:
-                        is_signer = True
-                elif not is_signer and hasattr(key, 'signer'):
-                    is_signer = bool(getattr(account_keys[whale_index], 'signer', False))
+            if not is_signer and whale_index != -1:
+                hdr = msg.get("header") or {}
+                num_sigs = hdr.get("numRequiredSignatures")
+                if isinstance(num_sigs, int) and whale_index < num_sigs:
+                    is_signer = True
 
             if whale_index == -1 or not is_signer:
                 log.info(
@@ -209,20 +230,102 @@ async def decode_transaction(signature_str: str, whale_wallet: str):
                     "Unsolicited airdrop, third-party router injection, or passive transfer. Ignoring."
                 )
                 return None
-                    
-            if whale_index != -1 and meta.pre_balances and meta.post_balances:
-                pre_sol = meta.pre_balances[whale_index] / 1_000_000_000
-                post_sol = meta.post_balances[whale_index] / 1_000_000_000
-                sol_delta = post_sol - pre_sol
-                
-                # If the delta is significant (>0.001 SOL), it was likely a swap. 
-                # This ignores tiny SOL balance changes from paying network fees (~0.000005).
+
+            pre_sol_bals = meta.get("preBalances") or []
+            post_sol_bals = meta.get("postBalances") or []
+            if whale_index < len(pre_sol_bals) and whale_index < len(post_sol_bals):
+                sol_delta = (post_sol_bals[whale_index] - pre_sol_bals[whale_index]) / 1_000_000_000
                 if abs(sol_delta) > 0.001:
-                    if SOL_MINT not in changes:
-                        changes[SOL_MINT] = 0.0
-                    changes[SOL_MINT] += sol_delta
-        except Exception as e:
-            log.warning(f"Failed to parse native SOL balances / provenance for {signature_str}: {e}")
+                    changes[SOL_MINT] = changes.get(SOL_MINT, 0.0) + sol_delta
+        else:
+            tx = response.value.transaction
+            meta = tx.meta
+            raw_block_time = getattr(response.value, "block_time", None)
+            if raw_block_time is None and isinstance(response.value, dict):
+                raw_block_time = response.value.get("blockTime") or response.value.get("block_time")
+            try:
+                block_time = float(raw_block_time) if raw_block_time is not None else None
+            except (TypeError, ValueError):
+                block_time = None
+            
+            if meta.err is not None:
+                log.info(f"Transaction {signature_str} failed. Ignoring.")
+                return None
+                
+            pre_balances = meta.pre_token_balances
+            post_balances = meta.post_token_balances
+            
+            # Helper to process token balances for our whale wallets
+            def process_balances(balances, is_post=False):
+                for b in balances or []:
+                    owner = str(b.owner)
+                    if owner == whale_wallet:
+                        mint = str(b.mint)
+                        ui_tok = b.ui_token_amount
+                        raw_val = ui_tok.ui_amount if getattr(ui_tok, "ui_amount", None) is not None else getattr(ui_tok, "ui_amount_string", None)
+                        try:
+                            amount = float(raw_val or 0.0)
+                        except (TypeError, ValueError):
+                            amount = 0.0
+                        if mint not in changes:
+                            changes[mint] = 0.0
+                        changes[mint] += amount if is_post else -amount
+                        
+            process_balances(pre_balances, is_post=False)
+            process_balances(post_balances, is_post=True)
+            
+            # Extract native SOL changes and verify signer provenance for the whale
+            try:
+                msg = getattr(tx.transaction, "message", None)
+                account_keys = getattr(msg, "account_keys", []) if msg else []
+                whale_index = -1
+                for i, key in enumerate(account_keys):
+                    key_str = str(key.pubkey) if hasattr(key, 'pubkey') else str(key)
+                    if key_str == whale_wallet:
+                        whale_index = i
+                        break
+                
+                # Signer Provenance Check (FOMO Radar defense against third-party router injection/airdrops)
+                is_signer = False
+                if msg is not None and whale_index != -1:
+                    if hasattr(msg, "is_signer"):
+                        try:
+                            is_signer = bool(msg.is_signer(whale_index))
+                        except Exception:
+                            pass
+                    if not is_signer and hasattr(msg, "header"):
+                        hdr = getattr(msg, "header", None)
+                        num_sigs = getattr(hdr, "num_required_signatures", None)
+                        if isinstance(num_sigs, int) and whale_index < num_sigs:
+                            is_signer = True
+                    elif not is_signer and isinstance(msg, dict):
+                        hdr = msg.get("header", {})
+                        num_sigs = hdr.get("numRequiredSignatures", None) if isinstance(hdr, dict) else getattr(hdr, "num_required_signatures", None)
+                        if isinstance(num_sigs, int) and whale_index < num_sigs:
+                            is_signer = True
+                    elif not is_signer and hasattr(account_keys[whale_index], 'signer'):
+                        is_signer = bool(getattr(account_keys[whale_index], 'signer', False))
+
+                if whale_index == -1 or not is_signer:
+                    log.info(
+                        f"Provenance check failed: {whale_wallet[:8]} was not an authorized signer on TX {signature_str[:10]}. "
+                        "Unsolicited airdrop, third-party router injection, or passive transfer. Ignoring."
+                    )
+                    return None
+                        
+                if whale_index != -1 and meta.pre_balances and meta.post_balances:
+                    pre_sol = meta.pre_balances[whale_index] / 1_000_000_000
+                    post_sol = meta.post_balances[whale_index] / 1_000_000_000
+                    sol_delta = post_sol - pre_sol
+                    
+                    # If the delta is significant (>0.001 SOL), it was likely a swap. 
+                    # This ignores tiny SOL balance changes from paying network fees (~0.000005).
+                    if abs(sol_delta) > 0.001:
+                        if SOL_MINT not in changes:
+                            changes[SOL_MINT] = 0.0
+                        changes[SOL_MINT] += sol_delta
+            except Exception as e:
+                log.warning(f"Failed to parse native SOL balances / provenance for {signature_str}: {e}")
         
         # Identify bought and sold tokens
         bought = []
