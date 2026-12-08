@@ -1,116 +1,191 @@
 {
-  "BxVqJPipyk7Qk9izLny8pwZEMneocz6dzQsWGmiuViSh": {
-    "discovered_at": 1795497086.23274,
-    "last_active": 1795497086.23274,
+  "9nYCNPz8YHa9RqvmL37nEiKZFsReGCrHaLwXiTF5x7QW": {
+    "discovered_at": 1796735721.4452806,
+    "last_active": 1796735721.202128,
     "status": "WHITELIST",
+    "verified_at": 1796735721.202128,
     "score": 80,
-    "winrate_7d": 70.0,
-    "trades_7d": 38,
-    "realized_7d": 1497.62,
-    "native_balance": 58.559,
+    "winrate_7d": 100.0,
+    "trades_7d": 14,
+    "buy_7d": 4,
+    "sell_7d": 10,
+    "realized_7d": 2359.65,
+    "profit_7d": 2359.65,
+    "realized_profit": 2359.65,
+    "winrate": 100.0,
+    "trades": 14,
+    "roi_pct": 239.27,
+    "bought_cost": 991.83,
+    "bought_fee": 9.56,
+    "fee_to_profit_pct": 0.41,
+    "runners_2x_plus": 1,
+    "avg_holding_seconds": 275.8,
+    "native_balance": 4.133,
     "tags": [
-      "smart_degen"
+      "proxima"
     ],
     "discovery_sources": [
       "gmgn",
-      "dexscreener"
+      "geckoterminal"
     ],
-    "note": "Verified active funded alpha (Score 80, WR 70.0%, 58.6 SOL)",
-    "realized_profit": 1497.62,
-    "winrate": 70.0,
-    "trades": 38
+    "origin": "top_trader(ballhog)",
+    "note": "Verified Dec 8 swing alpha (Score 80, WR 100.0%, ROI +239.3%, Fee 0.4%, 4.1 SOL, top_trader(ballhog))"
   },
-  "DgVqgyw4QuaktN5bvxauKJVCZBDGeiWn1mo6XmaYbLaD": {
-    "discovered_at": 1795497086.265998,
-    "last_active": 1795497086.265998,
+  "AhUGyd6p2e4GBzWNiUCmmzq8xeS6x6dAmj3mqMzu3Fkh": {
+    "discovered_at": 1796735721.4452806,
+    "last_active": 1796735721.202128,
     "status": "WHITELIST",
+    "verified_at": 1796735721.202128,
     "score": 70,
-    "winrate_7d": 45.45,
-    "trades_7d": 78,
-    "realized_7d": 2093.0,
-    "native_balance": 40.815,
+    "winrate_7d": 66.67,
+    "trades_7d": 6,
+    "buy_7d": 4,
+    "sell_7d": 2,
+    "realized_7d": 1438.3,
+    "profit_7d": 1438.3,
+    "realized_profit": 1438.3,
+    "winrate": 66.67,
+    "trades": 6,
+    "roi_pct": 744.98,
+    "bought_cost": 244.73,
+    "bought_fee": 3.14,
+    "fee_to_profit_pct": 0.22,
+    "runners_2x_plus": 1,
+    "avg_holding_seconds": 171497.0,
+    "native_balance": 20.541,
     "tags": [
-      "smart_degen",
+      "proxima"
+    ],
+    "discovery_sources": [
+      "gmgn",
+      "geckoterminal"
+    ],
+    "origin": "top_trader(ZAP)",
+    "note": "Verified Dec 8 swing alpha (Score 70, WR 66.7%, ROI +745.0%, Fee 0.2%, 20.5 SOL, top_trader(ZAP))"
+  },
+  "F2qWcgZGWZaRQhx8unjNDfwuKkLWPFVz4uyTfKWuLYUs": {
+    "discovered_at": 1796735721.4452806,
+    "last_active": 1796735721.202128,
+    "status": "WHITELIST",
+    "verified_at": 1796735721.202128,
+    "score": 70,
+    "winrate_7d": 66.67,
+    "trades_7d": 17,
+    "buy_7d": 14,
+    "sell_7d": 3,
+    "realized_7d": 1343.7,
+    "profit_7d": 1343.7,
+    "realized_profit": 1343.7,
+    "winrate": 66.67,
+    "trades": 17,
+    "roi_pct": 26.58,
+    "bought_cost": 5298.45,
+    "bought_fee": 11.0,
+    "fee_to_profit_pct": 0.82,
+    "runners_2x_plus": 1,
+    "avg_holding_seconds": 121557.0,
+    "native_balance": 70.291,
+    "tags": [],
+    "discovery_sources": [
+      "gmgn",
+      "dexscreener"
+    ],
+    "origin": "top_trader(Blip)",
+    "note": "Verified Dec 8 swing alpha (Score 70, WR 66.7%, ROI +26.6%, Fee 0.8%, 70.3 SOL, top_trader(Blip))"
+  },
+  "EiNTxAB4aTv22ZYxJrwNpAPZj7DGes1fCk21EsBGcWLc": {
+    "discovered_at": 1796735721.4452806,
+    "last_active": 1796735721.202128,
+    "status": "WHITELIST",
+    "verified_at": 1796735721.202128,
+    "score": 60,
+    "winrate_7d": 50.0,
+    "trades_7d": 30,
+    "buy_7d": 10,
+    "sell_7d": 20,
+    "realized_7d": 2846.53,
+    "profit_7d": 2846.53,
+    "realized_profit": 2846.53,
+    "winrate": 50.0,
+    "trades": 30,
+    "roi_pct": 61.11,
+    "bought_cost": 4502.94,
+    "bought_fee": 78.53,
+    "fee_to_profit_pct": 2.76,
+    "runners_2x_plus": 1,
+    "avg_holding_seconds": 96871.0,
+    "native_balance": 272.299,
+    "tags": [
+      "gmgn_go",
       "gmgn"
     ],
     "discovery_sources": [
       "gmgn",
       "dexscreener"
     ],
-    "note": "Verified active funded alpha (Score 70, WR 45.5%, 40.8 SOL)",
-    "realized_profit": 2093.0,
-    "winrate": 45.45,
-    "trades": 78
+    "origin": "top_trader(Poppy)",
+    "note": "Verified Dec 8 swing alpha (Score 60, WR 50.0%, ROI +61.1%, Fee 2.8%, 272.3 SOL, top_trader(Poppy))"
   },
-  "8cmGffUSgwt4k7hNbBBAaY7tXW1M8AHPB2YHUYdZE1aU": {
-    "discovered_at": 1795497086.2972903,
-    "last_active": 1795497086.2972903,
+  "BJXJKLnKPJYm5AVu79D1LXZ61jP25BHwx1ncudon6cxg": {
+    "discovered_at": 1796735721.4452806,
+    "last_active": 1796735721.202128,
     "status": "WHITELIST",
-    "score": 55,
-    "winrate_7d": 48.39,
-    "trades_7d": 172,
-    "realized_7d": 2420.45,
-    "native_balance": 60.31,
-    "tags": [
-      "smart_degen"
-    ],
+    "verified_at": 1796735721.202128,
+    "score": 60,
+    "winrate_7d": 50.0,
+    "trades_7d": 8,
+    "buy_7d": 5,
+    "sell_7d": 3,
+    "realized_7d": 1342.95,
+    "profit_7d": 1342.95,
+    "realized_profit": 1342.95,
+    "winrate": 50.0,
+    "trades": 8,
+    "roi_pct": 196.65,
+    "bought_cost": 1106.13,
+    "bought_fee": 6.24,
+    "fee_to_profit_pct": 0.46,
+    "runners_2x_plus": 1,
+    "avg_holding_seconds": 36276.5,
+    "native_balance": 38.573,
+    "tags": [],
     "discovery_sources": [
       "gmgn",
       "dexscreener"
     ],
-    "note": "Verified active funded alpha (Score 55, WR 48.4%, 60.3 SOL)",
-    "realized_profit": 2420.45,
-    "winrate": 48.39,
-    "trades": 172
+    "origin": "top_trader(SATINU)",
+    "note": "Verified Dec 8 swing alpha (Score 60, WR 50.0%, ROI +196.7%, Fee 0.5%, 38.6 SOL, top_trader(SATINU))"
   },
-  "FNeVJWWsSDoXvmL7CEFrxo7nThBbvz14hWPEG3z3qeT2": {
-    "discovered_at": 1789707012.2787077,
-    "last_active": 1794509861.751626,
+  "CvRhs2dG5WakRPmAAEzU7q5dExJQabUBqhivsRvKe2Cz": {
+    "discovered_at": 1795512013.5740683,
+    "last_active": 1796735721.202128,
     "status": "WHITELIST",
-    "alpha_score": 101.33,
-    "winrate_7d": 55.56,
-    "profit_7d": 12887.33,
-    "trades_7d": 88,
+    "verified_at": 1796735721.202128,
+    "score": 60,
+    "winrate_7d": 60.0,
+    "trades_7d": 69,
+    "buy_7d": 46,
+    "sell_7d": 23,
+    "realized_7d": 790.14,
+    "profit_7d": 790.14,
+    "realized_profit": 790.14,
+    "winrate": 60.0,
+    "trades": 69,
+    "roi_pct": 63.53,
+    "bought_cost": 1592.4,
+    "bought_fee": 16.04,
+    "fee_to_profit_pct": 2.03,
+    "runners_2x_plus": 0,
+    "avg_holding_seconds": 325912.6,
+    "native_balance": 7.007,
     "tags": [
-      "smart_degen"
+      "pumpfun"
     ],
-    "demoted_at": 1795431649.6493344,
-    "demotion_reason": "No recent verified profitable profile; removed from active whitelist during 2026-11-23 reconciliation",
-    "score": 80,
-    "realized_7d": 12887.33,
-    "native_balance": 35.839,
     "discovery_sources": [
-      "dex_onchain",
-      "gmgn"
+      "gmgn",
+      "geckoterminal"
     ],
-    "note": "Verified active funded alpha (Score 80, WR 55.6%, 35.8 SOL)",
-    "realized_profit": 12887.33,
-    "winrate": 55.56,
-    "trades": 88
-  },
-  "GqanDXxavK8VCV2qSZ7pS7FUUNh58j22rwjTCtBtm88o": {
-    "discovered_at": 1789707012.2777407,
-    "last_active": 1794509861.7532597,
-    "status": "WHITELIST",
-    "alpha_score": 115.03,
-    "winrate_7d": 58.33,
-    "profit_7d": 18349.74,
-    "trades_7d": 165,
-    "tags": [
-      "smart_degen"
-    ],
-    "demoted_at": 1795431649.6493344,
-    "demotion_reason": "No recent verified profitable profile; removed from active whitelist during 2026-11-23 reconciliation",
-    "score": 65,
-    "realized_7d": 18349.74,
-    "native_balance": 3.191,
-    "discovery_sources": [
-      "dex_onchain",
-      "gmgn"
-    ],
-    "note": "Verified active funded alpha (Score 65, WR 58.3%, 3.2 SOL)",
-    "realized_profit": 18349.74,
-    "winrate": 58.33,
-    "trades": 165
+    "origin": "top_trader(ZAP)",
+    "note": "Verified Dec 8 swing alpha (Score 60, WR 60.0%, ROI +63.5%, Fee 2.0%, 7.0 SOL, top_trader(ZAP))"
   }
 }
