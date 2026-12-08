@@ -2239,6 +2239,11 @@ async def record_trade(trade_data: dict):
                             f"GMGN buy failed for {token_address[:8]}: "
                             f"{buy_result.get('_error', 'unknown error')}. Skipping."
                         )
+                        STATE.record_signal_event({
+                            "wallet": wallet, "token_address": token_address, "symbol": symbol,
+                            "decision": "REJECTED", "mode": TRADE_MODE, "reason": "GMGN_BUY_FAILED",
+                            "detail": str(buy_result.get("_error", "unknown error"))[:300],
+                        })
                         continue
 
                     # Reserve exposure as soon as GMGN accepts the order. A polling timeout is
@@ -2302,6 +2307,16 @@ async def record_trade(trade_data: dict):
                     pos.current_price = entry_price
                     pos.entry_confirmation_status = "CONFIRMED"
                     pos.transition_to(PositionState.OPEN)
+                    STATE.record_signal_event({
+                        "wallet": wallet, "token_address": token_address, "symbol": symbol,
+                        "decision": "ACCEPTED", "mode": TRADE_MODE,
+                        "trade_size_usd": round(trade_size, 2),
+                        "entry_price": entry_price,
+                        "entry_mid_price": entry_mid_price,
+                        "entry_price_impact_pct": round(impact_pct, 3),
+                        "round_trip_loss_pct": round(rt_loss_pct, 3),
+                        "signal_age_seconds": round(float(sig_age), 3) if sig_age is not None else None,
+                    })
                     log.info(f"GMGN actual buy fill price for {token_address[:8]}: ${entry_price:.8f}")
 
                     if strategy_order_id == "POLLING_FALLBACK":
@@ -2391,6 +2406,11 @@ async def record_trade(trade_data: dict):
                 log.warning(f"Could not get Jupiter entry price for {token_address}.")
         except Exception as e:
             log.error(f"Unhandled error evaluating {token_address[:8]} from {wallet[:8]}: {e!r}", exc_info=True)
+            STATE.record_signal_event({
+                "wallet": wallet, "token_address": token_address,
+                "decision": "REJECTED", "mode": TRADE_MODE, "reason": "EVALUATION_ERROR",
+                "detail": repr(e)[:300],
+            })
         finally:
             if paper_debited > 0:
                 async with STATE._lock:

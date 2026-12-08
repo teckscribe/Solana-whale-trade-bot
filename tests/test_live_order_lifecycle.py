@@ -129,6 +129,56 @@ class TestLiveOrderLifecycle(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(restored.exit_order_id, "sell-1")
         self.assertEqual(restored.exit_confirmation_status, "POLL_TIMEOUT")
 
+    async def test_gmgn_trader_buy_and_env_key_isolation(self):
+        import gmgn_trader
+        # Regression: _is_anti_mev_enabled() must not pass a 2nd default arg to settings_manager.get()
+        self.assertIsInstance(gmgn_trader._is_anti_mev_enabled(), bool)
+
+        captured_args = {}
+        async def fake_cli(*args):
+            captured_args["args"] = args
+            return {"order_id": "ord-123", "strategy_order_id": "strat-456", "status": "pending"}
+
+        with mock.patch.object(gmgn_trader, "_run_gmgn_cli", side_effect=fake_cli), \
+             mock.patch("jito_bundle.get_effective_tip_lamports", mock.AsyncMock(return_value=5000)):
+            res = await gmgn_trader.execute_gmgn_buy(
+                "WalletPubkey1111111111111111111111111111111",
+                TOKEN,
+                50_000_000,
+                20.0,
+                10.0,
+            )
+
+        self.assertTrue(res["success"])
+        self.assertEqual(res["order_id"], "ord-123")
+        args_list = list(captured_args["args"])
+        self.assertIn("--tip-fee", args_list)
+        tip_val = float(args_list[args_list.index("--tip-fee") + 1])
+        self.assertGreaterEqual(tip_val, 0.00001)
+
+        # Regression: _run_gmgn_cli must NEVER overwrite GMGN_PRIVATE_KEY with WALLET_PRIVATE_KEY
+        captured_env = {}
+        fake_proc = mock.MagicMock()
+        fake_proc.returncode = 0
+        fake_proc.communicate = mock.AsyncMock(return_value=(b'{"ok": true}', b""))
+        async def fake_subproc(*cmd, **kwargs):
+            captured_env.update(kwargs.get("env") or {})
+            captured_env["_cmd"] = cmd
+            return fake_proc
+
+        with mock.patch.dict(os.environ, {
+                "WALLET_PRIVATE_KEY": "SolanaBase58WalletKey",
+                "GMGN_PRIVATE_KEY": "-----BEGIN PRIVATE KEY-----\nTEST\n-----END PRIVATE KEY-----",
+                "GMGN_API_KEY": "test-api-key",
+             }), \
+             mock.patch("asyncio.create_subprocess_exec", side_effect=fake_subproc):
+            out = await gmgn_trader._run_gmgn_cli("order", "get", "--chain", "sol", "--order-id", "123")
+
+        self.assertEqual(out, {"ok": True})
+        self.assertIn("--raw", captured_env["_cmd"])
+        self.assertTrue(captured_env["GMGN_PRIVATE_KEY"].startswith("-----BEGIN PRIVATE KEY-----"))
+        self.assertNotEqual(captured_env["GMGN_PRIVATE_KEY"], "SolanaBase58WalletKey")
+
 
 if __name__ == "__main__":
     unittest.main()

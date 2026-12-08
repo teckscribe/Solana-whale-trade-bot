@@ -46,24 +46,35 @@ async def _get_tip_fee_str_async() -> str:
     try:
         tip_lamports = await jito_bundle.get_effective_tip_lamports()
         if tip_lamports > 0:
+            # gmgn-cli enforces SOL tip fee >= 0.00001 SOL (10,000 lamports)
+            tip_lamports = max(int(tip_lamports), 10_000)
             return f"{tip_lamports / 1_000_000_000:.6f}"
     except Exception:
         pass
-    tip_sol = settings_manager.get("JITO_TIP_SOL")
-    if tip_sol is not None:
-        return f"{float(tip_sol):.6f}"
+    try:
+        tip_sol = settings_manager.get("JITO_TIP_SOL")
+        if tip_sol is not None:
+            return f"{max(float(tip_sol), 0.00001):.6f}"
+    except Exception:
+        pass
     return _DEFAULT_TIP_FEE
 
 def _get_tip_fee_str() -> str:
     """Synchronous fallback tip resolution from settings_manager."""
-    tip_sol = settings_manager.get("JITO_TIP_SOL")
-    if tip_sol is not None:
-        return f"{float(tip_sol):.6f}"
+    try:
+        tip_sol = settings_manager.get("JITO_TIP_SOL")
+        if tip_sol is not None:
+            return f"{max(float(tip_sol), 0.00001):.6f}"
+    except Exception:
+        pass
     return _DEFAULT_TIP_FEE
 
 def _is_anti_mev_enabled() -> bool:
     """Checks if Jito / anti-MEV protection is enabled."""
-    return bool(settings_manager.get("JITO_ENABLED", True))
+    try:
+        return bool(settings_manager.get("JITO_ENABLED"))
+    except Exception:
+        return True
 
 
 async def _run_gmgn_cli(*args) -> dict:
@@ -78,25 +89,34 @@ async def _run_gmgn_cli(*args) -> dict:
     shebang entirely, making this immune to future npm reinstalls.
     """
     import shutil
-    cli_bin = shutil.which("gmgn-cli") or "gmgn-cli"
-    node_bin = shutil.which("node") or "node"
+    env = os.environ.copy()
+    if os.name != "nt":
+        env["PATH"] = "/usr/local/bin:/usr/bin:/bin:" + env.get("PATH", "")
+    cli_bin = shutil.which("gmgn-cli", path=env.get("PATH")) or "gmgn-cli"
+    node_bin = shutil.which("node", path=env.get("PATH")) or "node"
     
+    cli_args = [str(a) for a in args]
+    if "--raw" not in cli_args:
+        cli_args.append("--raw")
+
     # Windows installs expose a .cmd launcher; Unix installs expose the JS entrypoint.
     # Choose once before launching. Never retry a timed-out swap with a second process:
     # the first invocation may already have submitted the transaction.
     if os.name == "nt" or str(cli_bin).lower().endswith((".cmd", ".bat", ".exe")):
-        cmd = [cli_bin] + [str(a) for a in args]
+        cmd = [cli_bin] + cli_args
     else:
-        cmd = [node_bin, cli_bin] + [str(a) for a in args]
+        cmd = [node_bin, cli_bin] + cli_args
     log.debug(f"gmgn-cli cmd: {' '.join(cmd)}")
 
     raw_output = ""
     try:
-        env = os.environ.copy()
         if os.getenv("GMGN_API_KEY"):
             env["GMGN_API_KEY"] = os.getenv("GMGN_API_KEY")
-        if os.getenv("WALLET_PRIVATE_KEY"):
-            env["GMGN_PRIVATE_KEY"] = os.getenv("WALLET_PRIVATE_KEY")
+        # IMPORTANT: GMGN_PRIVATE_KEY is GMGN's Ed25519 API signing PEM key (NOT Solana WALLET_PRIVATE_KEY).
+        # Never overwrite GMGN_PRIVATE_KEY with WALLET_PRIVATE_KEY; forward GMGN_PRIVATE_KEY if set,
+        # otherwise let gmgn-cli read ~/.config/gmgn/.env.
+        if os.getenv("GMGN_PRIVATE_KEY"):
+            env["GMGN_PRIVATE_KEY"] = os.getenv("GMGN_PRIVATE_KEY")
 
         proc = await asyncio.create_subprocess_exec(
             *cmd,
