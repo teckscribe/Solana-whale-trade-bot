@@ -23,6 +23,13 @@ from gmgn_trader import (
     execute_gmgn_buy, wait_for_order_confirmed,
     get_strategy_status, cancel_strategy_order, execute_gmgn_sell_all
 )
+from jupiter_trader import (
+    execute_jupiter_buy,
+    execute_jupiter_sell_all,
+    wait_for_tx_confirmed as wait_for_jupiter_tx_confirmed,
+    extract_swap_fill_deltas as extract_jupiter_fill_deltas,
+    get_spl_token_balance_raw as get_jupiter_token_balance_raw,
+)
 
 # Load Environment Variables & Settings
 load_dotenv()
@@ -53,6 +60,9 @@ PAPER_FEE_PCT_PER_LEG = float(settings_manager.get("PAPER_FEE_PCT_PER_LEG"))
 MAX_PRICE_IMPACT_PCT = float(settings_manager.get("MAX_PRICE_IMPACT_PCT"))
 MAX_POOL_SHARE_PCT = float(settings_manager.get("MAX_POOL_SHARE_PCT"))
 MAX_PORTFOLIO_EXPOSURE_PCT = float(settings_manager.get("MAX_PORTFOLIO_EXPOSURE_PCT"))
+TRAILING_STOP_ENABLED = bool(settings_manager.get("TRAILING_STOP_ENABLED"))
+TRAILING_STOP_ACTIVATION_PCT = float(settings_manager.get("TRAILING_STOP_ACTIVATION_PCT"))
+TRAILING_STOP_CALLBACK_PCT = float(settings_manager.get("TRAILING_STOP_CALLBACK_PCT"))
 
 WAVE_FILTER_ENABLED = bool(settings_manager.get("WAVE_FILTER_ENABLED"))
 WAVE_WINDOW_SECONDS = int(settings_manager.get("WAVE_WINDOW_SECONDS"))
@@ -63,6 +73,8 @@ MAX_ENTRIES_PER_TOKEN_24H = int(settings_manager.get("MAX_ENTRIES_PER_TOKEN_24H"
 MAX_ROUND_TRIP_LOSS_PCT = float(settings_manager.get("MAX_ROUND_TRIP_LOSS_PCT"))
 MAX_DAILY_LOSS_PCT = float(settings_manager.get("MAX_DAILY_LOSS_PCT"))
 MAX_SIGNAL_AGE_SECONDS = float(settings_manager.get("MAX_SIGNAL_AGE_SECONDS"))
+LIVE_EXECUTION_ENGINE = str(settings_manager.get("LIVE_EXECUTION_ENGINE") or "JUPITER").upper()
+JUPITER_BUY_SLIPPAGE_BPS = int(settings_manager.get("JUPITER_BUY_SLIPPAGE_BPS") or 200)
 
 SOL_BASE_TX_FEE = 0.000005
 PRIORITY_FEE_SOL = float(os.getenv("GMGN_PRIORITY_FEE", "0.00001"))
@@ -86,7 +98,7 @@ def _refresh_settings():
     global TRAILING_STOP_ENABLED, TRAILING_STOP_ACTIVATION_PCT, TRAILING_STOP_CALLBACK_PCT
     global WAVE_FILTER_ENABLED, WAVE_WINDOW_SECONDS, WAVE_MIN_WALLETS, WAVE_MAX_BUY_SOL
     global TOKEN_COOLDOWN_MINUTES, MAX_ENTRIES_PER_TOKEN_24H, MAX_ROUND_TRIP_LOSS_PCT, MAX_DAILY_LOSS_PCT, MAX_SIGNAL_AGE_SECONDS
-    global ATA_RENT_RECLAIMED
+    global ATA_RENT_RECLAIMED, LIVE_EXECUTION_ENGINE, JUPITER_BUY_SLIPPAGE_BPS
     try:
         TRADE_MODE = settings_manager.get("TRADE_MODE")
         ALLOCATION_PCT = float(settings_manager.get("ALLOCATION_PCT"))
@@ -120,6 +132,8 @@ def _refresh_settings():
         MAX_DAILY_LOSS_PCT = float(settings_manager.get("MAX_DAILY_LOSS_PCT"))
         MAX_SIGNAL_AGE_SECONDS = float(settings_manager.get("MAX_SIGNAL_AGE_SECONDS"))
         ATA_RENT_RECLAIMED = bool(settings_manager.get("ATA_RENT_RECLAIMED"))
+        LIVE_EXECUTION_ENGINE = str(settings_manager.get("LIVE_EXECUTION_ENGINE") or "JUPITER").upper()
+        JUPITER_BUY_SLIPPAGE_BPS = int(settings_manager.get("JUPITER_BUY_SLIPPAGE_BPS") or 200)
         POLL_INTERVAL = max(2.0, (60 * MAX_CONCURRENT_TRADES) / 280.0)
 
         if TRADE_MODE == "PAPER":
@@ -543,7 +557,21 @@ async def restore_active_trades():
                     wallet_address = os.getenv("WALLET_ADDRESS", "")
 
             if _is_live():
-                if position.state == PositionState.PENDING_ENTRY:
+                pos_engine = str(getattr(position, "execution_engine", "") or "").upper()
+                if pos_engine == "JUPITER" and not strategy_order_id:
+                    if position.state == PositionState.PENDING_ENTRY:
+                        task = asyncio.create_task(monitor_pending_jupiter_buy(token, wallet_address))
+                    else:
+                        task = asyncio.create_task(
+                            monitor_jupiter_live_position(
+                                wallet, token, entry_price, entry_time, trade_size, wallet_address,
+                                actual_entry_cost_usd=actual_entry_cost_usd,
+                                tokens_held=position.tokens_held,
+                                token_decimals=position.token_decimals,
+                                entry_mid_price=position.entry_mid_price,
+                            )
+                        )
+                elif position.state == PositionState.PENDING_ENTRY:
                     task = asyncio.create_task(monitor_pending_gmgn_buy(token, wallet_address))
                 else:
                     task = asyncio.create_task(
@@ -1239,6 +1267,691 @@ async def monitor_gmgn_position(
                 f"GMGN strategy {strategy_order_id[:8]} for {token[:8]} → {status} | "
                 f"elapsed {elapsed:.0f}s"
             )
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Direct Jupiter LIVE Trade Management (On-Chain + Hardened 2s Local Monitor)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _is_urgent_exit_reason(reason: str) -> bool:
+    r = str(reason or "").upper()
+    return r.startswith(("STOP_LOSS", "PANIC_SELL", "WHALE_SOLD", "DEAD_VOLUME", "DEAD_TOKEN"))
+
+
+def _check_live_panic_triggered(entry_ts: float) -> bool:
+    """Checks both panic.json and gmgn_panic.json written by Telegram/Web Panic Sell."""
+    for fname in ("panic.json", "gmgn_panic.json"):
+        if not os.path.exists(fname):
+            continue
+        try:
+            with open(fname, "r", encoding="utf-8") as f:
+                pdata = json.load(f)
+            if float(pdata.get("panic_timestamp", 0) or 0) > entry_ts:
+                return True
+        except Exception as e:
+            log.warning(f"JUPITER LIVE: Failed to read {fname}: {e}")
+    return False
+
+
+async def close_live_jupiter_trade(
+    wallet: str,
+    token: str,
+    entry_time: datetime,
+    entry_price: float,
+    exit_price: float,
+    max_profit: float,
+    trade_size: float,
+    reason: str,
+    real_entry_cost_usd: Optional[float] = None,
+    real_exit_proceeds_usd: Optional[float] = None,
+    tokens_held: float = 0.0,
+    token_decimals: Optional[int] = None,
+    exit_signature: Optional[str] = None,
+    settlement_confirmed: bool = False,
+) -> bool:
+    """
+    Record a confirmed on-chain Jupiter LIVE trade close to the ML dataset and notify Telegram.
+    Refuses to close locally unless on-chain settlement has been confirmed.
+    """
+    if not settlement_confirmed:
+        log.error(
+            f"Refusing to close live Jupiter position {token[:8]} without confirmed on-chain settlement."
+        )
+        return False
+
+    hold_duration = (datetime.now(timezone.utc) - entry_time).total_seconds()
+    entry_cost = float(real_entry_cost_usd) if (real_entry_cost_usd and real_entry_cost_usd > 0) else float(trade_size)
+    fill_available = real_exit_proceeds_usd is not None and entry_cost > 0
+
+    if fill_available:
+        net_profit_usd = float(real_exit_proceeds_usd) - entry_cost
+        net_profit_pct = (net_profit_usd / entry_cost) * 100.0 if entry_cost > 0 else 0.0
+        real_pct = round(net_profit_pct, 2)
+    else:
+        net_profit_pct = (((exit_price - entry_price) / entry_price) * 100.0) - 1.0 if entry_price > 0 else 0.0
+        net_profit_usd = entry_cost * (net_profit_pct / 100.0)
+        real_pct = None
+
+    async with _dashboard_lock:
+        pos = STATE.get_position(token)
+        if pos and isinstance(pos, Position):
+            pos.mark_closed(exit_price, reason)
+        _active_trades.pop(token, None)
+    await _persist_active_positions_now()
+
+    if fill_available:
+        log.info(
+            f"JUPITER LIVE close {token[:8]} → {reason} | "
+            f"ON-CHAIN FILL: ${net_profit_usd:+.2f} ({real_pct:+.2f}%) | "
+            f"cost=${entry_cost:.2f} proceeds=${real_exit_proceeds_usd:.2f}"
+        )
+    else:
+        log.info(
+            f"JUPITER LIVE close {token[:8]} → {reason} | "
+            f"Est: {net_profit_pct:+.2f}% (${net_profit_usd:+.2f})"
+        )
+
+    trade_record = {
+        "timestamp_entry": entry_time.isoformat(),
+        "whale_wallet": wallet,
+        "token_address": token,
+        "entry_usd_price": entry_price,
+        "exit_usd_price": exit_price,
+        "trade_size_usd": round(trade_size, 2),
+        "hold_duration_seconds": int(hold_duration),
+        "net_profit_percent": round(net_profit_pct, 2),
+        "net_profit_usd": round(net_profit_usd, 4),
+        "max_profit_percent": round(float(max_profit or 0.0), 2),
+        "exit_reason": reason,
+        "trade_mode": TRADE_MODE,
+        "real_entry_cost_usd": round(entry_cost, 4),
+        "real_exit_proceeds_usd": round(float(real_exit_proceeds_usd), 4) if fill_available else None,
+        "real_net_profit_usd": round(net_profit_usd, 4) if fill_available else None,
+        "real_net_profit_percent": real_pct,
+        "fill_data_available": fill_available,
+        "pricing_source": "jupiter_onchain_fill" if fill_available else "dexscreener_reconciled",
+        "tokens_held": tokens_held,
+        "token_decimals": token_decimals,
+        "exit_signature": exit_signature,
+        "execution_engine": "JUPITER",
+    }
+
+    STATE.register_token_exit(token, cooldown_minutes=TOKEN_COOLDOWN_MINUTES, net_profit_usd=net_profit_usd)
+    STATE.record_daily_pnl(net_profit_usd)
+    STATE.record_closed_trade(trade_record)
+    send_exit_alert(trade_record)
+    return True
+
+
+async def _attempt_confirmed_jupiter_sell(
+    wallet: str,
+    token: str,
+    entry_time: datetime,
+    entry_price: float,
+    fallback_exit_price: float,
+    max_profit: float,
+    trade_size: float,
+    reason: str,
+    wallet_address: str,
+    actual_entry_cost_usd: Optional[float] = None,
+    tokens_held: float = 0.0,
+    token_decimals: Optional[int] = None,
+) -> bool:
+    """
+    Submit or reconcile one direct Jupiter on-chain sell and close locally ONLY after confirmation.
+    Prevents double-selling by reconciling any in-flight exit signature before re-submitting.
+    """
+    pos = STATE.get_position(token)
+    pending_sig = getattr(pos, "exit_order_id", None) if isinstance(pos, Position) else None
+    new_submission = not pending_sig
+
+    if pending_sig:
+        conf = await wait_for_jupiter_tx_confirmed(pending_sig, max_wait_seconds=15.0)
+        if conf.get("confirmed"):
+            sol_price = await get_sol_price_usd()
+            deltas = await extract_jupiter_fill_deltas(pending_sig, wallet_address, token)
+            sol_rec = (
+                float(deltas["sol_delta"])
+                if (deltas.get("ok") and deltas.get("sol_delta") is not None and deltas["sol_delta"] > 0)
+                else None
+            )
+            proceeds_usd = (sol_rec * sol_price) if (sol_rec is not None and sol_price > 0) else None
+            exit_px = (proceeds_usd / tokens_held) if (proceeds_usd and tokens_held > 0) else fallback_exit_price
+            if isinstance(pos, Position):
+                pos.exit_confirmation_status = "CONFIRMED"
+            return await close_live_jupiter_trade(
+                wallet, token, entry_time, entry_price, exit_px, max_profit, trade_size,
+                pos.exit_reason or reason if isinstance(pos, Position) else reason,
+                real_entry_cost_usd=actual_entry_cost_usd,
+                real_exit_proceeds_usd=proceeds_usd,
+                tokens_held=tokens_held,
+                token_decimals=token_decimals,
+                exit_signature=pending_sig,
+                settlement_confirmed=True,
+            )
+
+        status = str(conf.get("status") or "UNKNOWN")
+        if status.lower() in ("failed", "expired"):
+            # Confirmed not landed — safe to clear signature and retry on next cycle
+            if isinstance(pos, Position):
+                pos.exit_order_id = None
+                pos.exit_confirmation_status = status.upper()
+                pos.revert_exit()
+                await _persist_active_positions_now()
+            log.warning(f"JUPITER LIVE sell tx {pending_sig[:12]} ended as {status}; reverting to retry.")
+            return False
+
+        # Still pending/unknown: check if balance already hit zero
+        bal = await get_jupiter_token_balance_raw(wallet_address, token)
+        if bal.get("ok") and bal["raw_amount"] == 0:
+            if isinstance(pos, Position):
+                pos.exit_confirmation_status = "BALANCE_RECONCILED"
+            return await close_live_jupiter_trade(
+                wallet, token, entry_time, entry_price, fallback_exit_price, max_profit, trade_size,
+                f"{(pos.exit_reason if isinstance(pos, Position) and pos.exit_reason else reason)}_BALANCE_RECONCILED",
+                real_entry_cost_usd=actual_entry_cost_usd,
+                real_exit_proceeds_usd=None,
+                tokens_held=tokens_held,
+                token_decimals=token_decimals,
+                exit_signature=pending_sig,
+                settlement_confirmed=True,
+            )
+        return False
+
+    # Fresh sell submission
+    if isinstance(pos, Position):
+        if pos.can_exit():
+            pos.begin_exit(reason)
+        elif pos.state != PositionState.PENDING_EXIT:
+            return False
+
+    urgent = _is_urgent_exit_reason(reason)
+    sell_result = await execute_jupiter_sell_all(WALLET_PRIVATE_KEY, token, urgent=urgent)
+    sig = sell_result.get("signature")
+    if isinstance(pos, Position) and sig:
+        pos.exit_order_id = str(sig)
+        pos.exit_confirmation_status = str(sell_result.get("status") or "PENDING").upper()
+        await _persist_active_positions_now()
+
+    if not sell_result.get("confirmed"):
+        status = str(sell_result.get("status") or sell_result.get("_error") or "UNKNOWN")
+        if isinstance(pos, Position):
+            pos.exit_confirmation_status = status.upper()
+            if status.lower() in ("failed", "expired", "no_route", "build_failed", "sign_failed", "send_failed"):
+                pos.exit_order_id = None
+                pos.revert_exit()
+                await _persist_active_positions_now()
+            elif not sig:
+                pos.exit_confirmation_status = "SUBMISSION_UNKNOWN"
+                await _persist_active_positions_now()
+        if new_submission:
+            log.critical(
+                f"JUPITER LIVE sell for {token[:8]} not confirmed (status={status}, sig={sig or 'none'}). "
+                "Position remains tracked for reconciliation/retry."
+            )
+            send_error_alert(
+                f"🚨 JUPITER LIVE SELL NOT CONFIRMED\n"
+                f"Token: {token[:8]}...\n"
+                f"Reason: {reason}\n"
+                f"Sig: {sig[:16] + '...' if sig else 'not returned'}\n"
+                f"Status: {status}\n"
+                f"Bot will keep reconciling/retrying automatically."
+            )
+        return False
+
+    sol_price = await get_sol_price_usd()
+    sol_received = sell_result.get("sol_received")
+    proceeds_usd = (float(sol_received) * sol_price) if (sol_received is not None and sol_price > 0) else None
+    tokens_sold = float(sell_result.get("tokens_sold") or tokens_held or 0.0)
+    exit_px = (proceeds_usd / tokens_sold) if (proceeds_usd and tokens_sold > 0) else fallback_exit_price
+
+    if isinstance(pos, Position):
+        pos.exit_confirmation_status = "CONFIRMED"
+    final_reason = f"{reason}_BALANCE_RECONCILED" if sell_result.get("already_zero") else reason
+    return await close_live_jupiter_trade(
+        wallet, token, entry_time, entry_price, exit_px, max_profit, trade_size, final_reason,
+        real_entry_cost_usd=actual_entry_cost_usd,
+        real_exit_proceeds_usd=proceeds_usd,
+        tokens_held=tokens_sold or tokens_held,
+        token_decimals=token_decimals,
+        exit_signature=sig,
+        settlement_confirmed=True,
+    )
+
+
+async def monitor_pending_jupiter_buy(token: str, wallet_address: str):
+    """Reconcile an in-flight Jupiter LIVE buy until confirmed or terminally failed/expired."""
+    while True:
+        pos = STATE.get_position(token)
+        if not isinstance(pos, Position) or pos.state != PositionState.PENDING_ENTRY:
+            return
+        sig = pos.entry_order_id
+
+        if sig:
+            conf = await wait_for_jupiter_tx_confirmed(sig, max_wait_seconds=25.0)
+            status = str(conf.get("status") or "UNKNOWN")
+            pos.entry_confirmation_status = status.upper()
+
+            if conf.get("confirmed"):
+                sol_price = await get_sol_price_usd()
+                deltas = await extract_jupiter_fill_deltas(sig, wallet_address, token)
+                if deltas.get("ok") and deltas.get("token_delta_ui") and deltas["token_delta_ui"] > 0:
+                    pos.tokens_held = float(deltas["token_delta_ui"])
+                if deltas.get("ok") and deltas.get("decimals") is not None:
+                    pos.token_decimals = int(deltas["decimals"])
+                if deltas.get("ok") and deltas.get("sol_delta") is not None and deltas["sol_delta"] < 0 and sol_price > 0:
+                    pos.actual_entry_cost_usd = abs(float(deltas["sol_delta"])) * sol_price
+                    if pos.tokens_held > 0:
+                        pos.entry_price = pos.actual_entry_cost_usd / pos.tokens_held
+                        pos.current_price = pos.entry_price
+                pos.entry_confirmation_status = "CONFIRMED"
+                pos.transition_to(PositionState.OPEN)
+                await _persist_active_positions_now()
+                log.info(f"Late JUPITER LIVE buy confirmed for {token[:8]} (sig {sig[:12]}).")
+                send_trade_alert({
+                    "token": token,
+                    "side": "BUY",
+                    "mode": TRADE_MODE,
+                    "wallet": pos.wallet,
+                    "amount": f"${pos.trade_size:.2f} via Jupiter (late confirmation reconciled)",
+                })
+                await monitor_jupiter_live_position(
+                    pos.wallet, token, pos.entry_price,
+                    datetime.fromisoformat(pos.entry_time), pos.trade_size, wallet_address,
+                    actual_entry_cost_usd=pos.actual_entry_cost_usd,
+                    tokens_held=pos.tokens_held,
+                    token_decimals=pos.token_decimals,
+                    entry_mid_price=pos.entry_mid_price,
+                )
+                return
+
+            if status.lower() in ("failed", "expired"):
+                bal = await get_jupiter_token_balance_raw(wallet_address, token)
+                if not bal.get("ok") or bal["raw_amount"] == 0:
+                    pos.transition_to(PositionState.FAILED)
+                    async with _dashboard_lock:
+                        STATE.remove_position(token)
+                    await _persist_active_positions_now()
+                    log.error(f"JUPITER LIVE buy {sig[:12]} ended as {status}; exposure released for {token[:8]}.")
+                    return
+
+        # Fallback balance check (if submission_unknown or RPC status lagged)
+        bal = await get_jupiter_token_balance_raw(wallet_address, token)
+        if bal.get("ok") and bal["raw_amount"] > 0:
+            pos.tokens_held = bal["ui_amount"]
+            if bal.get("decimals") is not None:
+                pos.token_decimals = int(bal["decimals"])
+            pos.entry_confirmation_status = "BALANCE_CONFIRMED"
+            pos.transition_to(PositionState.OPEN)
+            await _persist_active_positions_now()
+            log.warning(f"JUPITER LIVE buy for {token[:8]} reconciled via on-chain token balance ({pos.tokens_held:.4f}).")
+            send_trade_alert({
+                "token": token,
+                "side": "BUY",
+                "mode": TRADE_MODE,
+                "wallet": pos.wallet,
+                "amount": f"${pos.trade_size:.2f} via Jupiter (balance-confirmed)",
+            })
+            await monitor_jupiter_live_position(
+                pos.wallet, token, pos.entry_price,
+                datetime.fromisoformat(pos.entry_time), pos.trade_size, wallet_address,
+                actual_entry_cost_usd=pos.actual_entry_cost_usd,
+                tokens_held=pos.tokens_held,
+                token_decimals=pos.token_decimals,
+                entry_mid_price=pos.entry_mid_price,
+            )
+            return
+
+        await asyncio.sleep(8.0)
+
+
+async def monitor_jupiter_live_position(
+    wallet: str,
+    token: str,
+    entry_price: float,
+    entry_time: datetime,
+    trade_size: float,
+    wallet_address: str,
+    actual_entry_cost_usd: Optional[float] = None,
+    tokens_held: float = 0.0,
+    token_decimals: Optional[int] = None,
+    entry_mid_price: float = 0.0,
+):
+    """
+    Hardened 2-second local monitor for direct Jupiter LIVE positions:
+      - Enforces TP (+TAKE_PROFIT_PCT), Hard SL (STOP_LOSS_PCT), Trailing Stop,
+        Timeout, instant WHALE_SOLD exits, and Telegram PANIC_SELL.
+      - Dual-source SL defense: polls DexScreener every POLL_INTERVAL (~2s) AND checks
+        executable Jupiter sell quote every 3rd loop (~6s) so lagging oracles never miss a dump,
+        while rejecting phantom TP/SL glitches.
+      - Periodically verifies live on-chain SPL balance so manual sells reconcile cleanly.
+      - Uses escalating slippage ladder (5% -> 15% -> 30%) on urgent SL/panic/whale exits.
+    """
+    import time as _time
+
+    trigger_ref = entry_mid_price if entry_mid_price > 0 else entry_price
+    log.info(
+        f"JUPITER LIVE MONITOR started: {token[:8]}... | fill=${entry_price:.8f} (mid=${trigger_ref:.8f}) | "
+        f"${trade_size:.2f} ({tokens_held:.4f} tokens) | TP +{TAKE_PROFIT_PCT:.0f}% / SL {STOP_LOSS_PCT:.0f}%"
+    )
+    last_price = trigger_ref
+    max_profit = 0.0
+    failed_api_calls = 0
+    stagnant_loops = 0
+    loop_count = 0
+    last_balance_check = 0.0
+
+    while True:
+        await asyncio.sleep(POLL_INTERVAL + random.uniform(0.05, 0.5))
+        loop_count += 1
+        elapsed = (datetime.now(timezone.utc) - entry_time).total_seconds()
+
+        # 1. Reconcile any in-flight exit signature before taking new action
+        pending_pos = STATE.get_position(token)
+        if pending_pos is None:
+            return
+        if isinstance(pending_pos, Position) and pending_pos.exit_order_id:
+            if await _attempt_confirmed_jupiter_sell(
+                wallet, token, entry_time, entry_price, last_price, max_profit,
+                trade_size, pending_pos.exit_reason or "EXIT_RECONCILIATION", wallet_address,
+                actual_entry_cost_usd=actual_entry_cost_usd,
+                tokens_held=pending_pos.tokens_held or tokens_held,
+                token_decimals=pending_pos.token_decimals if pending_pos.token_decimals is not None else token_decimals,
+            ):
+                break
+            continue
+
+        # 2. Periodic on-chain balance verification (~12s) to detect manual/external closes
+        if elapsed > 10.0 and (_time.time() - last_balance_check >= 12.0) and wallet_address:
+            last_balance_check = _time.time()
+            bal = await get_jupiter_token_balance_raw(wallet_address, token)
+            if bal.get("ok"):
+                if bal["raw_amount"] == 0:
+                    move_pct = ((last_price - entry_price) / entry_price) * 100.0 if (entry_price > 0 and last_price > 0) else 0.0
+                    inferred = "MANUAL_OR_EXTERNAL_PROFIT" if move_pct >= 0 else "MANUAL_OR_EXTERNAL_LOSS"
+                    log.info(f"JUPITER LIVE: On-chain balance for {token[:8]} is 0 — closing as {inferred}.")
+                    await close_live_jupiter_trade(
+                        wallet, token, entry_time, entry_price, last_price, max_profit,
+                        trade_size, inferred,
+                        real_entry_cost_usd=actual_entry_cost_usd,
+                        real_exit_proceeds_usd=None,
+                        tokens_held=tokens_held,
+                        token_decimals=token_decimals,
+                        settlement_confirmed=True,
+                    )
+                    break
+                elif tokens_held <= 0 and bal["ui_amount"] > 0:
+                    tokens_held = bal["ui_amount"]
+                    if bal.get("decimals") is not None:
+                        token_decimals = int(bal["decimals"])
+                    if isinstance(pending_pos, Position):
+                        pending_pos.tokens_held = tokens_held
+                        if token_decimals is not None:
+                            pending_pos.token_decimals = token_decimals
+
+        # 3. Determine exit trigger (Panic > Whale Sold > Timeout > Price/Executable Quote)
+        exit_reason = None
+        exit_price = last_price
+
+        if _check_live_panic_triggered(entry_time.timestamp()):
+            log.warning(f"🚨 JUPITER LIVE: PANIC SELL triggered for {token[:8]}!")
+            exit_reason = "PANIC_SELL"
+        else:
+            requested = STATE.pop_exit_request(token)
+            if requested:
+                log.info(f"JUPITER LIVE: Exit requested for {token[:8]} ({requested}).")
+                exit_reason = requested
+            elif TIMEOUT_ENABLED and elapsed >= MAX_HOLD_SECONDS:
+                exit_reason = "TIMEOUT"
+
+        # 4. Price polling (DexScreener mid + periodic Jupiter executable sell quote)
+        if not exit_reason:
+            current_price = await get_live_price(token)
+            if current_price <= 0:
+                failed_api_calls += 1
+                if failed_api_calls >= 30:
+                    exit_reason = "DEAD_TOKEN_API"
+            else:
+                failed_api_calls = 0
+                if current_price == last_price:
+                    stagnant_loops += 1
+                    if stagnant_loops >= 120:
+                        exit_reason = "DEAD_VOLUME"
+                else:
+                    stagnant_loops = 0
+                last_price = current_price
+
+                pos = STATE.get_position(token)
+                if isinstance(pos, Position):
+                    pos.elapsed = int(elapsed)
+                    should_exit, trigger = pos.update_price(
+                        current_price,
+                        TAKE_PROFIT_PCT,
+                        STOP_LOSS_PCT,
+                        trailing_stop_enabled=TRAILING_STOP_ENABLED,
+                        trailing_activation_pct=TRAILING_STOP_ACTIVATION_PCT,
+                        trailing_callback_pct=TRAILING_STOP_CALLBACK_PCT,
+                    )
+                    max_profit = pos.max_profit
+                    if should_exit:
+                        exit_reason = trigger
+                        exit_price = current_price
+
+            # Dual-source SL check every ~6s (3 loops): catch sudden crashes even if DexScreener lags
+            if not exit_reason and loop_count % 3 == 0 and tokens_held > 0 and token_decimals is not None and entry_price > 0:
+                sol_px = await get_sol_price_usd()
+                if sol_px > 0:
+                    exec_px = await get_executable_price_usd(token, tokens_held, token_decimals, sol_px)
+                    if exec_px > 0:
+                        exec_move_pct = ((exec_px - entry_price) / entry_price) * 100.0
+                        if exec_move_pct <= STOP_LOSS_PCT:
+                            log.warning(
+                                f"⚡ JUPITER LIVE EXECUTABLE SL HIT for {token[:8]}: "
+                                f"real DEX quote {exec_move_pct:.2f}% <= {STOP_LOSS_PCT:.1f}% (DexScreener mid lagged)."
+                            )
+                            exit_reason = "STOP_LOSS_EXEC"
+                            exit_price = exec_px
+
+        if not exit_reason:
+            continue
+
+        # 5. Phantom TP / Phantom SL verification against real Jupiter executable quote
+        if exit_reason in ("TAKE_PROFIT", "STOP_LOSS") and tokens_held > 0 and token_decimals is not None and entry_price > 0:
+            sol_px = await get_sol_price_usd()
+            if sol_px > 0:
+                exec_px = await get_executable_price_usd(token, tokens_held, token_decimals, sol_px)
+                if exec_px > 0:
+                    exec_pct = ((exec_px - entry_price) / entry_price) * 100.0
+                    if exit_reason == "TAKE_PROFIT" and exec_pct < 0.0:
+                        log.warning(
+                            f"⚠️ JUPITER LIVE PHANTOM TP REJECTED for {token[:8]}: DexScreener triggered TP, "
+                            f"but real Jupiter sell quote is {exec_pct:.2f}%. Continuing to hold."
+                        )
+                        continue
+                    if exit_reason == "STOP_LOSS" and exec_pct >= 0.0:
+                        if exec_pct >= TAKE_PROFIT_PCT:
+                            log.info(
+                                f"🎯 JUPITER LIVE RECLASSIFYING {token[:8]}: mid hit SL but real DEX fill is +{exec_pct:.2f}% -> TAKE_PROFIT."
+                            )
+                            exit_reason = "TAKE_PROFIT"
+                            exit_price = exec_px
+                        else:
+                            log.warning(
+                                f"⚠️ JUPITER LIVE PHANTOM SL REJECTED for {token[:8]}: DexScreener triggered SL, "
+                                f"but real Jupiter sell quote is +{exec_pct:.2f}%. Continuing to hold."
+                            )
+                            continue
+                elif exit_reason == "TAKE_PROFIT":
+                    log.warning(f"⚠️ JUPITER LIVE PHANTOM TP REJECTED for {token[:8]}: no executable sell route right now.")
+                    continue
+
+        # 6. Execute confirmed on-chain Jupiter sell
+        log.info(f"JUPITER LIVE: Triggered {exit_reason} for {token[:8]} at ${exit_price:.8f} — executing sell...")
+        if await _attempt_confirmed_jupiter_sell(
+            wallet, token, entry_time, entry_price, exit_price, max_profit,
+            trade_size, exit_reason, wallet_address,
+            actual_entry_cost_usd=actual_entry_cost_usd,
+            tokens_held=tokens_held,
+            token_decimals=token_decimals,
+        ):
+            break
+
+
+async def _execute_live_jupiter_entry(
+    wallet: str,
+    token_address: str,
+    symbol: str,
+    lamports: int,
+    trade_size: float,
+    sol_price: float,
+    entry_price: float,
+    entry_mid_price: float,
+    tokens_held: float,
+    token_decimals: int,
+    impact_pct: float,
+    rt_loss_pct: float,
+    sig_age: Optional[float],
+    recent_whales: set,
+    now_ts: float,
+    trade_data: dict,
+    wallet_address: str,
+) -> bool:
+    """Execute a LIVE entry directly via Jupiter Swap API v1 + launch hardened 2s monitor."""
+    log.info(f"JUPITER LIVE: Executing direct on-chain buy for {token_address[:8]}... investing {lamports/1e9:.4f} SOL")
+    buy_result = await execute_jupiter_buy(
+        WALLET_PRIVATE_KEY,
+        token_address,
+        lamports,
+        slippage_bps=JUPITER_BUY_SLIPPAGE_BPS,
+    )
+
+    if not buy_result.get("confirmed"):
+        status = str(buy_result.get("status") or "failed")
+        sig = buy_result.get("signature")
+        if status == "poll_timeout" or buy_result.get("submission_unknown"):
+            entry_time = datetime.now(timezone.utc)
+            pos = Position(
+                token=token_address,
+                symbol=symbol,
+                wallet=wallet,
+                entry_price=entry_price,
+                trade_size=trade_size,
+                tokens_held=tokens_held,
+                token_decimals=token_decimals,
+                entry_price_impact_pct=impact_pct,
+                actual_entry_cost_usd=trade_size,
+                state=PositionState.PENDING_ENTRY,
+                entry_time=entry_time.isoformat(),
+                mode=TRADE_MODE,
+                execution_engine="JUPITER",
+                strategy_order_id=None,
+                entry_order_id=sig,
+                entry_confirmation_status=status.upper(),
+                entry_mid_price=entry_mid_price,
+            )
+            pos.consensus_whales = set(recent_whales)
+            async with _dashboard_lock:
+                STATE.add_position(token_address, pos)
+                STATE.register_token_entry(token_address, now_ts=now_ts)
+            await _persist_active_positions_now()
+            send_error_alert(
+                f"🚨 JUPITER LIVE BUY CONFIRMATION PENDING\n"
+                f"Token: {token_address[:8]}... ({symbol})\n"
+                f"Sig: {sig[:16] + '...' if sig else 'unknown'}\n"
+                f"Status: {status}\n"
+                f"Exposure remains reserved while on-chain confirmation is reconciled."
+            )
+            task = asyncio.create_task(monitor_pending_jupiter_buy(token_address, wallet_address))
+            _background_tasks.add(task)
+            task.add_done_callback(_background_tasks.discard)
+            return True
+
+        log.warning(
+            f"JUPITER LIVE buy failed for {token_address[:8]}: "
+            f"{buy_result.get('_error', status)}. Skipping."
+        )
+        STATE.record_signal_event({
+            "wallet": wallet, "token_address": token_address, "symbol": symbol,
+            "decision": "REJECTED", "mode": TRADE_MODE, "reason": "JUPITER_BUY_FAILED",
+            "detail": str(buy_result.get("_error", status))[:300],
+        })
+        return False
+
+    # Confirmed on-chain buy! Use real on-chain SOL spent & exact tokens received
+    sol_spent = float(buy_result.get("sol_spent") or (lamports / 1e9))
+    real_entry_cost_usd = sol_spent * sol_price if sol_price > 0 else trade_size
+    real_tokens_held = float(buy_result.get("tokens_received") or tokens_held or 0.0)
+    real_decimals = buy_result.get("token_decimals") if buy_result.get("token_decimals") is not None else token_decimals
+    real_entry_price = (real_entry_cost_usd / real_tokens_held) if (real_entry_cost_usd > 0 and real_tokens_held > 0) else entry_price
+    signature = buy_result.get("signature")
+    entry_time = datetime.now(timezone.utc)
+
+    pos = Position(
+        token=token_address,
+        symbol=symbol,
+        wallet=wallet,
+        entry_price=real_entry_price,
+        trade_size=real_entry_cost_usd,
+        tokens_held=real_tokens_held,
+        token_decimals=real_decimals,
+        entry_price_impact_pct=impact_pct,
+        actual_entry_cost_usd=real_entry_cost_usd,
+        state=PositionState.OPEN,
+        entry_time=entry_time.isoformat(),
+        mode=TRADE_MODE,
+        execution_engine="JUPITER",
+        strategy_order_id=None,
+        entry_order_id=signature,
+        entry_confirmation_status="CONFIRMED",
+        entry_mid_price=entry_mid_price,
+    )
+    pos.consensus_whales = set(recent_whales)
+    async with _dashboard_lock:
+        STATE.add_position(token_address, pos)
+        STATE.register_token_entry(token_address, now_ts=now_ts)
+        STATE.record_signal_event({
+            "wallet": wallet, "token_address": token_address, "symbol": symbol,
+            "decision": "ACCEPTED", "mode": TRADE_MODE, "execution_engine": "JUPITER",
+            "signature": signature,
+            "trade_size_usd": round(real_entry_cost_usd, 2),
+            "sol_spent": round(sol_spent, 6),
+            "entry_price": real_entry_price,
+            "entry_mid_price": entry_mid_price,
+            "entry_price_impact_pct": round(impact_pct, 3),
+            "round_trip_loss_pct": round(rt_loss_pct, 3),
+            "signal_age_seconds": round(float(sig_age), 3) if sig_age is not None else None,
+        })
+    await _persist_active_positions_now()
+
+    log.info(
+        f"JUPITER LIVE BUY CONFIRMED: {token_address[:8]}... ({symbol}) | "
+        f"Whale {wallet[:8]} | {sol_spent:.5f} SOL (${real_entry_cost_usd:.2f}) | "
+        f"{real_tokens_held:.4f} tokens @ ${real_entry_price:.8f} | sig={str(signature)[:16]}..."
+    )
+
+    alert_data = trade_data.copy()
+    alert_data["token"] = token_address
+    alert_data["side"] = "BUY"
+    alert_data["mode"] = TRADE_MODE
+    alert_data["amount"] = (
+        f"{sol_spent:.4f} SOL (${real_entry_cost_usd:.2f}) via Jupiter "
+        f"(Local TP+{int(TAKE_PROFIT_PCT)}% / SL-{int(abs(STOP_LOSS_PCT))}% / Trail)"
+    )
+    send_trade_alert(alert_data)
+
+    task = asyncio.create_task(
+        monitor_jupiter_live_position(
+            wallet, token_address, real_entry_price, entry_time,
+            real_entry_cost_usd, wallet_address,
+            actual_entry_cost_usd=real_entry_cost_usd,
+            tokens_held=real_tokens_held,
+            token_decimals=real_decimals,
+            entry_mid_price=entry_mid_price,
+        )
+    )
+    _background_tasks.add(task)
+    task.add_done_callback(_background_tasks.discard)
+    return True
 
 
 # --- Core ML Data Engine ---
@@ -2183,13 +2896,36 @@ async def record_trade(trade_data: dict):
                     else:
                         log.info(f"ML ENGINE APPROVED TRADE: {token_address}. Confidence {confidence:.2f}% >= {ML_CONFIDENCE}%.")
 
-                # ── LIVE: GMGN Execution ──────────────────────────────────────────────
+                # ── LIVE Execution (Direct Jupiter default, or GMGN / AUTO fallback) ─
                 if _is_live():
 
                     try:
                         wallet_address = str(Keypair.from_base58_string(WALLET_PRIVATE_KEY).pubkey())
                     except Exception as e:
                         log.error(f"Failed to derive wallet address: {e}. Skipping trade.")
+                        continue
+
+                    live_engine = str(LIVE_EXECUTION_ENGINE or "JUPITER").upper()
+                    if live_engine == "JUPITER":
+                        await _execute_live_jupiter_entry(
+                            wallet=wallet,
+                            token_address=token_address,
+                            symbol=symbol,
+                            lamports=lamports,
+                            trade_size=trade_size,
+                            sol_price=sol_price,
+                            entry_price=entry_price,
+                            entry_mid_price=entry_mid_price,
+                            tokens_held=tokens_held,
+                            token_decimals=token_decimals,
+                            impact_pct=impact_pct,
+                            rt_loss_pct=rt_loss_pct,
+                            sig_age=sig_age,
+                            recent_whales=recent_whales,
+                            now_ts=now_ts,
+                            trade_data=trade_data,
+                            wallet_address=wallet_address,
+                        )
                         continue
 
                     log.info(f"GMGN LIVE: Executing buy for {token_address[:8]}... investing {lamports/1e9:.4f} SOL")
@@ -2202,6 +2938,33 @@ async def record_trade(trade_data: dict):
                     )
 
                     if not buy_result.get("success"):
+                        err_str = str(buy_result.get("_error", "unknown error"))
+                        if live_engine == "AUTO" and any(
+                            k in err_str for k in ("PLAN_UPGRADE_REQUIRED", "HTTP 403", "gmgn_cli_not_installed")
+                        ):
+                            log.warning(
+                                f"GMGN unavailable ({err_str[:120]}); AUTO-falling back to Direct Jupiter for {token_address[:8]}."
+                            )
+                            await _execute_live_jupiter_entry(
+                                wallet=wallet,
+                                token_address=token_address,
+                                symbol=symbol,
+                                lamports=lamports,
+                                trade_size=trade_size,
+                                sol_price=sol_price,
+                                entry_price=entry_price,
+                                entry_mid_price=entry_mid_price,
+                                tokens_held=tokens_held,
+                                token_decimals=token_decimals,
+                                impact_pct=impact_pct,
+                                rt_loss_pct=rt_loss_pct,
+                                sig_age=sig_age,
+                                recent_whales=recent_whales,
+                                now_ts=now_ts,
+                                trade_data=trade_data,
+                                wallet_address=wallet_address,
+                            )
+                            continue
                         if buy_result.get("submission_unknown"):
                             entry_time = datetime.now(timezone.utc)
                             pos = Position(

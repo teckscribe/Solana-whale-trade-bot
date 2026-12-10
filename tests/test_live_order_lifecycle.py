@@ -179,6 +179,188 @@ class TestLiveOrderLifecycle(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(captured_env["GMGN_PRIVATE_KEY"].startswith("-----BEGIN PRIVATE KEY-----"))
         self.assertNotEqual(captured_env["GMGN_PRIVATE_KEY"], "SolanaBase58WalletKey")
 
+    async def test_jupiter_buy_sign_confirm_and_delta_extraction(self):
+        import jupiter_trader
+        from solders.keypair import Keypair
+
+        kp = Keypair()
+        pk_b58 = str(kp)
+        pubkey_str = str(kp.pubkey())
+        sig_fake = "5FakeJupiterBuySig1111111111111111111111111111111111111111111111111111111111111111"
+
+        async def fake_rpc(method, params, timeout=15.0):
+            if method == "sendTransaction":
+                return {"result": sig_fake}
+            if method == "getSignatureStatuses":
+                return {"result": {"value": [{"err": None, "confirmationStatus": "confirmed"}]}}
+            if method == "getTransaction":
+                return {
+                    "result": {
+                        "version": 0,
+                        "transaction": {"message": {"accountKeys": [{"pubkey": pubkey_str}]}},
+                        "meta": {
+                            "preBalances": [600_000_000],
+                            "postBalances": [511_000_000],  # spent 0.089 SOL incl fees
+                            "preTokenBalances": [],
+                            "postTokenBalances": [{
+                                "owner": pubkey_str,
+                                "mint": TOKEN,
+                                "uiTokenAmount": {"amount": "1234500000", "uiAmount": 1234.5, "decimals": 6},
+                            }],
+                        },
+                    }
+                }
+            return {"result": None}
+
+        with mock.patch("jupiter_api.get_swap_quote", mock.AsyncMock(return_value={"outAmount": "1234500000"})) as q_mock, \
+             mock.patch.object(jupiter_trader, "_build_swap_transaction", mock.AsyncMock(return_value={"swapTransaction": "AA==", "lastValidBlockHeight": 999})), \
+             mock.patch.object(jupiter_trader, "_sign_versioned_tx_b64", return_value=("SIGNED_B64", sig_fake)), \
+             mock.patch.object(jupiter_trader, "_rpc_post", side_effect=fake_rpc):
+            res = await jupiter_trader.execute_jupiter_buy(pk_b58, TOKEN, 88_500_000, slippage_bps=200)
+
+        self.assertTrue(res["success"])
+        self.assertTrue(res["confirmed"])
+        self.assertEqual(res["signature"], sig_fake)
+        self.assertAlmostEqual(res["sol_spent"], 0.089, places=5)
+        self.assertAlmostEqual(res["tokens_received"], 1234.5, places=4)
+        self.assertEqual(res["token_decimals"], 6)
+        q_mock.assert_awaited_once_with(
+            jupiter_trader.SOL_MINT, TOKEN, 88_500_000, use_cache=False, slippage_bps=200
+        )
+
+    async def test_jupiter_sell_all_escalating_slippage_ladder(self):
+        import jupiter_trader
+        from solders.keypair import Keypair
+
+        kp = Keypair()
+        pk_b58 = str(kp)
+        pubkey_str = str(kp.pubkey())
+        slippages_seen = []
+        skip_preflights = []
+
+        async def fake_quote(in_mint, out_mint, amt, use_cache=False, slippage_bps=50):
+            slippages_seen.append(slippage_bps)
+            return {"outAmount": "79000000"}
+
+        async def fake_send(signed_b64, skip_preflight=False):
+            skip_preflights.append(skip_preflight)
+            return {"ok": True, "signature": f"SellSigAttempt{len(skip_preflights)}", "submission_unknown": False}
+
+        conf_results = [
+            {"confirmed": False, "status": "failed"},     # attempt 1 (500 bps) fails on slippage
+            {"confirmed": True, "status": "confirmed"},   # attempt 2 (1500 bps, skipPreflight=True) lands
+        ]
+        deltas_ok = {
+            "ok": True, "sol_delta": 0.0792, "token_delta_ui": -1234.5,
+            "token_delta_raw": -1234500000, "decimals": 6,
+        }
+
+        with mock.patch.object(jupiter_trader, "get_spl_token_balance_raw", mock.AsyncMock(return_value={"ok": True, "raw_amount": 1234500000, "ui_amount": 1234.5, "decimals": 6})), \
+             mock.patch("jupiter_api.get_swap_quote", side_effect=fake_quote), \
+             mock.patch.object(jupiter_trader, "_build_swap_transaction", mock.AsyncMock(return_value={"swapTransaction": "AA==", "lastValidBlockHeight": 999})), \
+             mock.patch.object(jupiter_trader, "_sign_versioned_tx_b64", return_value=("SIGNED_B64", "Sig")), \
+             mock.patch.object(jupiter_trader, "_send_signed_tx", side_effect=fake_send), \
+             mock.patch.object(jupiter_trader, "wait_for_tx_confirmed", mock.AsyncMock(side_effect=conf_results)), \
+             mock.patch.object(jupiter_trader, "extract_swap_fill_deltas", mock.AsyncMock(return_value=deltas_ok)), \
+             mock.patch("asyncio.sleep", mock.AsyncMock()):
+            res = await jupiter_trader.execute_jupiter_sell_all(pk_b58, TOKEN, urgent=True)
+
+        self.assertTrue(res["confirmed"])
+        self.assertEqual(slippages_seen, [500, 1500])
+        self.assertEqual(skip_preflights, [False, True])
+        self.assertAlmostEqual(res["sol_received"], 0.0792, places=4)
+
+    async def test_jupiter_live_close_refuses_unconfirmed_and_reconciles_pending_sell(self):
+        pos = Position(TOKEN, "LIVE", WALLET, 0.01, 5.24, tokens_held=524.0, token_decimals=6, mode="LIVE", execution_engine="JUPITER")
+        trade_brain.STATE.add_position(TOKEN, pos)
+
+        # 1. Must refuse close without confirmed on-chain settlement
+        with mock.patch.object(trade_brain, "send_exit_alert") as alert, \
+             mock.patch.object(trade_brain, "_persist_active_positions_now", mock.AsyncMock()):
+            closed = await trade_brain.close_live_jupiter_trade(
+                WALLET, TOKEN, datetime.now(timezone.utc), 0.01, 0.012, 20.0, 5.24, "TAKE_PROFIT",
+                settlement_confirmed=False,
+            )
+        self.assertFalse(closed)
+        self.assertIn(TOKEN, trade_brain.STATE.active)
+        alert.assert_not_called()
+
+        # 2. Must reconcile pending exit_order_id without calling execute_jupiter_sell_all again
+        pos.begin_exit("STOP_LOSS")
+        pos.exit_order_id = "PendingExitSig111111111111111111111111111111"
+        with mock.patch.object(trade_brain, "wait_for_jupiter_tx_confirmed", mock.AsyncMock(return_value={"confirmed": True, "status": "confirmed"})), \
+             mock.patch.object(trade_brain, "get_sol_price_usd", mock.AsyncMock(return_value=60.0)), \
+             mock.patch.object(trade_brain, "extract_jupiter_fill_deltas", mock.AsyncMock(return_value={"ok": True, "sol_delta": 0.078})), \
+             mock.patch.object(trade_brain, "execute_jupiter_sell_all", mock.AsyncMock()) as submit_mock, \
+             mock.patch.object(trade_brain, "send_exit_alert") as alert, \
+             mock.patch.object(trade_brain, "_persist_active_positions_now", mock.AsyncMock()):
+            closed = await trade_brain._attempt_confirmed_jupiter_sell(
+                WALLET, TOKEN, datetime.now(timezone.utc), 0.01, 0.0089, 0.0, 5.24,
+                "STOP_LOSS", "WalletAddr", actual_entry_cost_usd=5.24, tokens_held=524.0, token_decimals=6,
+            )
+        self.assertTrue(closed)
+        submit_mock.assert_not_awaited()
+        self.assertNotIn(TOKEN, trade_brain.STATE.active)
+        self.assertEqual(len(trade_brain.STATE.closed_trades), 1)
+        rec = trade_brain.STATE.closed_trades[0]
+        self.assertEqual(rec["execution_engine"], "JUPITER")
+        self.assertTrue(rec["fill_data_available"])
+        self.assertAlmostEqual(rec["real_exit_proceeds_usd"], 4.68, places=2)
+        alert.assert_called_once()
+
+    async def test_jupiter_live_monitor_catches_executable_stop_loss_when_mid_lags(self):
+        pos = Position(
+            TOKEN, "ZAP", WALLET, 0.01, 5.24,
+            tokens_held=524.0, token_decimals=6,
+            mode="LIVE", execution_engine="JUPITER", entry_mid_price=0.01,
+        )
+        trade_brain.STATE.add_position(TOKEN, pos)
+
+        # DexScreener mid stays flat at 0.0100 (lagging), but on loop 3 Jupiter executable quote is 0.0085 (-15% <= -10% SL)
+        with mock.patch("asyncio.sleep", mock.AsyncMock()), \
+             mock.patch.object(trade_brain, "get_live_price", mock.AsyncMock(return_value=0.01)), \
+             mock.patch.object(trade_brain, "get_sol_price_usd", mock.AsyncMock(return_value=60.0)), \
+             mock.patch.object(trade_brain, "get_executable_price_usd", mock.AsyncMock(return_value=0.0085)), \
+             mock.patch.object(trade_brain, "_attempt_confirmed_jupiter_sell", mock.AsyncMock(return_value=True)) as sell_mock:
+            await trade_brain.monitor_jupiter_live_position(
+                WALLET, TOKEN, 0.01, datetime.now(timezone.utc), 5.24, "WalletAddr",
+                actual_entry_cost_usd=5.24, tokens_held=524.0, token_decimals=6, entry_mid_price=0.01,
+            )
+
+        sell_mock.assert_awaited_once()
+        # Positional arg index 7 is `reason`
+        self.assertEqual(sell_mock.await_args.args[7], "STOP_LOSS_EXEC")
+
+    async def test_restore_active_trades_resumes_jupiter_live_monitor(self):
+        import json, tempfile
+        pos = Position(
+            TOKEN, "ZAP", WALLET, 0.01, 5.24,
+            tokens_held=524.0, token_decimals=6,
+            mode="LIVE", execution_engine="JUPITER",
+            entry_order_id="BuySig1111", entry_mid_price=0.01,
+        )
+        with tempfile.TemporaryDirectory() as td:
+            live_file = os.path.join(td, "live_trades.json")
+            with open(live_file, "w", encoding="utf-8") as f:
+                json.dump([pos.to_dict()], f)
+
+            mon_mock = mock.AsyncMock()
+            with mock.patch.object(trade_brain, "LIVE_TRADES_FILE", live_file), \
+                 mock.patch.object(trade_brain, "init_json"), \
+                 mock.patch.object(trade_brain, "_is_live", return_value=True), \
+                 mock.patch.object(trade_brain, "monitor_jupiter_live_position", mon_mock), \
+                 mock.patch.object(trade_brain, "_live_dashboard_loop", mock.AsyncMock()):
+                prev_dash = trade_brain._dashboard_task
+                trade_brain._dashboard_task = mock.MagicMock()
+                try:
+                    await trade_brain.restore_active_trades()
+                    await trade_brain.asyncio.sleep(0)
+                finally:
+                    trade_brain._dashboard_task = prev_dash
+
+            self.assertIn(TOKEN, trade_brain.STATE.active)
+            mon_mock.assert_awaited_once()
+
 
 if __name__ == "__main__":
     unittest.main()

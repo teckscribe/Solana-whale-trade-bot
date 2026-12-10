@@ -325,14 +325,15 @@ async def get_live_price(token_address: str) -> float:
 
 
 async def get_swap_quote(input_mint: str, output_mint: str, amount_lamports: int,
-                         use_cache: bool = True) -> Optional[Dict[str, Any]]:
+                         use_cache: bool = True, slippage_bps: int = 50) -> Optional[Dict[str, Any]]:
     """
     Fetches the best swap route from Jupiter Aggregator V6 using connection pool and rate budgeting.
     Returns the route dictionary if successful, None otherwise.
     """
     global _last_alert_time
 
-    cache_key = f"{input_mint}_{output_mint}_{amount_lamports}"
+    slippage_bps = max(1, int(slippage_bps))
+    cache_key = f"{input_mint}_{output_mint}_{amount_lamports}_{slippage_bps}"
     now = time.time()
     _prune_cache(_quote_cache, 60)
     if use_cache and cache_key in _quote_cache:
@@ -340,7 +341,7 @@ async def get_swap_quote(input_mint: str, output_mint: str, amount_lamports: int
         if now - timestamp < 60:
             return cached_quote.copy() if isinstance(cached_quote, dict) else cached_quote
 
-    url = f"{JUPITER_QUOTE_API}?inputMint={input_mint}&outputMint={output_mint}&amount={amount_lamports}&slippageBps=50"
+    url = f"{JUPITER_QUOTE_API}?inputMint={input_mint}&outputMint={output_mint}&amount={amount_lamports}&slippageBps={slippage_bps}"
     quote = await jupiter_get(url)
     if quote:
         _quote_cache[cache_key] = (quote, now)
