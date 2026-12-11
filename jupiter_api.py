@@ -40,6 +40,7 @@ MAX_CACHE_ENTRIES = 500
 
 _price_cache: Dict[str, Tuple[Tuple[float, str, str, float, float], float]] = {}
 _liquidity_cache: Dict[str, Tuple[float, float]] = {}  # token -> (liquidity_usd, cached_at)
+_m5_change_cache: Dict[str, Tuple[float, float]] = {}  # token -> (m5_pct_change, cached_at)
 _decimals_cache: Dict[str, int] = {}                   # mint -> int
 _quote_cache: Dict[str, Tuple[Dict[str, Any], float]] = {}
 
@@ -65,6 +66,7 @@ def prune_all_caches():
     """Unified cache maintenance called periodically to reclaim memory."""
     _prune_cache(_price_cache, CACHE_TTL)
     _prune_cache(_liquidity_cache, CACHE_TTL)
+    _prune_cache(_m5_change_cache, CACHE_TTL)
     _prune_cache(_quote_cache, 60)
     if len(_decimals_cache) > MAX_DECIMALS_CACHE:
         for stale in list(_decimals_cache)[:500]:
@@ -134,6 +136,12 @@ async def get_token_price_usd(token_address: str, use_cache: bool = True) -> tup
                 _liquidity_cache[token_address] = (
                     float((pair.get("liquidity") or {}).get("usd") or 0.0), now
                 )
+                m5_raw = (pair.get("priceChange") or {}).get("m5")
+                if m5_raw is not None:
+                    try:
+                        _m5_change_cache[token_address] = (float(m5_raw), now)
+                    except (TypeError, ValueError):
+                        pass
                 result = (price, symbol, name, volume_24h, market_cap)
                 _price_cache[token_address] = (result, now)
                 return result
@@ -159,6 +167,19 @@ async def get_pool_liquidity_usd(token_address: str) -> float:
     await get_token_price_usd(token_address)
     cached = _liquidity_cache.get(token_address)
     return cached[0] if cached else 0.0
+
+
+def get_cached_m5_change(token_address: str, max_age: float = CACHE_TTL) -> Optional[float]:
+    """
+    Returns cached 5-minute percentage price change populated by DexScreener's
+    get_token_price_usd() call (0ms lookup), or None if absent/stale.
+    """
+    if not token_address:
+        return None
+    cached = _m5_change_cache.get(token_address)
+    if cached and (time.time() - cached[1]) < max_age:
+        return cached[0]
+    return None
 
 
 # ─────────────────────────────────────────────────────────────────────────────

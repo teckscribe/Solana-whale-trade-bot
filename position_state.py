@@ -188,6 +188,7 @@ class Position:
         trailing_stop_enabled: bool = True,
         trailing_activation_pct: float = 5.0,
         trailing_callback_pct: float = 3.0,
+        trailing_ref_price: float = 0.0,
     ) -> Tuple[bool, str]:
         """
         Updates current price, recalculates PnL metrics, updates High Water Mark,
@@ -228,13 +229,15 @@ class Position:
 
         # 3. Check Trailing Stop (Dynamic Profit Lock)
         if trailing_stop_enabled:
-            # Activate trailing stop once profit crosses activation threshold
-            if not self.trailing_stop_active and self.profit_pct >= trailing_activation_pct:
+            trail_base = trailing_ref_price if trailing_ref_price > 0 else ref
+            trail_profit_pct = ((current_price - trail_base) / trail_base) * 100.0 if trail_base > 0 else self.profit_pct
+            # Activate trailing stop once profit crosses activation threshold above cost basis
+            if not self.trailing_stop_active and trail_profit_pct >= trailing_activation_pct:
                 self.trailing_stop_active = True
                 if self.state == PositionState.OPEN:
                     self.transition_to(PositionState.TRAILING_PROFIT)
                 log.info(
-                    f"🎯 Trailing Stop Activated for {self.token[:8]} at +{self.profit_pct:.2f}% "
+                    f"🎯 Trailing Stop Activated for {self.token[:8]} at +{trail_profit_pct:.2f}% "
                     f"(Peak: ${self.high_water_mark_price:.8f}, Callback: {trailing_callback_pct}%)"
                 )
 
@@ -245,7 +248,7 @@ class Position:
                     log.info(
                         f"⚡ Trailing Stop Triggered for {self.token[:8]}! "
                         f"Retraced {retracement_pct:.2f}% from peak ${self.high_water_mark_price:.8f} "
-                        f"(Exit profit: {self.profit_pct:+.2f}%)"
+                        f"(Exit profit vs fill: {trail_profit_pct:+.2f}%)"
                     )
                     return True, "TRAILING_STOP"
 

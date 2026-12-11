@@ -79,6 +79,7 @@ class _RecordTradeBase(unittest.TestCase):
         STATE.signal_journal_buffer.clear()
         self._patches = [
             mock.patch.object(trade_brain, "init_json", lambda: None),
+            mock.patch.object(trade_brain, "MIN_WHALE_BUY_SOL", 0.0),
             mock.patch("whale_manager.get_whale_status", lambda w: "WHITELIST"),
         ]
         for p in self._patches:

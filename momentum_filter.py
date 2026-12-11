@@ -69,12 +69,40 @@ async def check_momentum(token_address: str, max_pump_pct: Optional[float] = Non
     Returns True if the token is SAFE to buy.
     Returns False if the token has pumped more than max_pump_pct in the last 5 minutes.
     If max_pump_pct <= 0, 5-minute pump check is DISABLED.
+
+    Fast-path: uses DexScreener's 5m priceChange already cached by get_token_price_usd()
+    (0ms latency) instead of blocking live entries for 10-25s on GeckoTerminal's rate limiter.
     """
     if max_pump_pct is None:
         max_pump_pct = _max_pump_pct()
     if max_pump_pct <= 0:
         return True
+
+    # 1. Zero-latency fast path: DexScreener m5 cached during pre-trade screen
     try:
+        import jupiter_api
+        m5_pct = jupiter_api.get_cached_m5_change(token_address)
+        if m5_pct is None:
+            # Fast DexScreener fetch (~250ms, 300 req/min budget) before touching GeckoTerminal
+            await jupiter_api.get_token_price_usd(token_address, use_cache=True)
+            m5_pct = jupiter_api.get_cached_m5_change(token_address)
+        if m5_pct is not None:
+            if m5_pct > max_pump_pct:
+                log.warning(
+                    f"🚨 Momentum Filter (DexScreener 5m): {token_address[:8]} pumped +{m5_pct:.1f}% > {max_pump_pct:.1f}%! Blocking trade."
+                )
+                return False
+            return True
+    except Exception as e:
+        log.debug(f"Momentum filter DexScreener fast-path fallback: {e}")
+
+    # 2. Fallback: GeckoTerminal OHLCV ONLY if not currently throttled/cooling down
+    try:
+        gecko_budget = getattr(connection_pool, "GECKOTERMINAL_BUDGET", None)
+        if gecko_budget is not None and getattr(gecko_budget, "_blocked_until", 0.0) > time.time():
+            log.debug(f"Momentum filter: GeckoTerminal cooling down; failing open for {token_address[:8]} to preserve entry speed.")
+            return True
+
         pool_address = await _resolve_top_pool(token_address)
         if not pool_address:
             log.debug(f"Momentum filter: no pool found for {token_address}, skipping check (fail-open).")
@@ -87,9 +115,6 @@ async def check_momentum(token_address: str, max_pump_pct: Optional[float] = Non
             if not data or len(data) < 2:
                 return True
 
-            # data format: [timestamp, open, high, low, close, volume]
-            # data[0] is most recent minute, data[-1] is oldest minute in window.
-            # Evaluate both closed candle [t-1] (data[1]) and latest candle plus 5m low->high spike.
             closed_bar = data[1] if len(data) >= 3 else data[0]
             ref_close = max(float(closed_bar[4] or 0.0), float(data[0][4] or 0.0))
             oldest_open = float(data[-1][1] or 0.0)

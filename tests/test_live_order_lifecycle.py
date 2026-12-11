@@ -22,6 +22,11 @@ class TestLiveOrderLifecycle(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         trade_brain.STATE.active.clear()
         trade_brain.STATE.closed_trades.clear()
+        trade_brain.STATE.token_cooldown_until.clear()
+        trade_brain.STATE.token_loss_timestamps.clear()
+        trade_brain.STATE.token_consecutive_losses.clear()
+        trade_brain.STATE.recent_buy_signals.clear()
+        trade_brain.STATE.signal_journal_buffer.clear()
 
     def tearDown(self):
         trade_brain.STATE.active.clear()
@@ -360,6 +365,74 @@ class TestLiveOrderLifecycle(unittest.IsolatedAsyncioTestCase):
 
             self.assertIn(TOKEN, trade_brain.STATE.active)
             mon_mock.assert_awaited_once()
+
+    async def test_momentum_filter_uses_dexscreener_m5_fast_path(self):
+        import jupiter_api, momentum_filter, connection_pool, time
+        jupiter_api._m5_change_cache[TOKEN] = (95.0, time.time())
+        try:
+            with mock.patch.object(connection_pool, "gecko_get", mock.AsyncMock()) as gecko_mock:
+                safe_pump = await momentum_filter.check_momentum(TOKEN, max_pump_pct=80.0)
+                jupiter_api._m5_change_cache[TOKEN] = (12.5, time.time())
+                safe_normal = await momentum_filter.check_momentum(TOKEN, max_pump_pct=80.0)
+            self.assertFalse(safe_pump)
+            self.assertTrue(safe_normal)
+            gecko_mock.assert_not_awaited()
+        finally:
+            jupiter_api._m5_change_cache.pop(TOKEN, None)
+
+    def test_trailing_stop_uses_fill_cost_basis_when_supplied(self):
+        # Mid was $1.00, actual on-chain fill was $1.04 (+4% slippage/fees)
+        pos = Position(
+            TOKEN, "JOHN", WALLET, entry_price=1.04, trade_size=5.29,
+            mode="LIVE", execution_engine="JUPITER", entry_mid_price=1.00,
+        )
+        # Price rallies to $1.11 (+11% vs mid, but only +6.73% vs actual fill $1.04):
+        # Must NOT activate trailing stop yet at 10% live threshold above actual fill.
+        should_exit, _ = pos.update_price(
+            1.11, take_profit_pct=20.0, stop_loss_pct=-10.0,
+            trailing_stop_enabled=True, trailing_activation_pct=10.0,
+            trailing_callback_pct=3.5, trailing_ref_price=1.04,
+        )
+        self.assertFalse(should_exit)
+        self.assertFalse(pos.trailing_stop_active)
+
+        # Price rallies to $1.15 (+10.58% above actual fill $1.04) -> activates trailing stop
+        should_exit, _ = pos.update_price(
+            1.15, take_profit_pct=20.0, stop_loss_pct=-10.0,
+            trailing_stop_enabled=True, trailing_activation_pct=10.0,
+            trailing_callback_pct=3.5, trailing_ref_price=1.04,
+        )
+        self.assertFalse(should_exit)
+        self.assertTrue(pos.trailing_stop_active)
+
+        # Pullback 3.9% to $1.105 (+6.25% above actual fill $1.04) -> locks REAL profit!
+        should_exit, reason = pos.update_price(
+            1.105, take_profit_pct=20.0, stop_loss_pct=-10.0,
+            trailing_stop_enabled=True, trailing_activation_pct=10.0,
+            trailing_callback_pct=3.5, trailing_ref_price=1.04,
+        )
+        self.assertTrue(should_exit)
+        self.assertEqual(reason, "TRAILING_STOP")
+
+    async def test_min_whale_buy_sol_rejects_low_conviction_dust_buy(self):
+        trade_brain.STATE.signal_journal_buffer.clear()
+        with mock.patch("whale_manager.get_whale_status", return_value="WHITELIST"), \
+             mock.patch.object(trade_brain, "init_json"), \
+             mock.patch.object(trade_brain, "MIN_WHALE_BUY_SOL", 0.25), \
+             mock.patch.object(trade_brain, "get_token_price_usd", mock.AsyncMock()) as price_mock:
+            prev_dash = trade_brain._dashboard_task
+            trade_brain._dashboard_task = mock.MagicMock()
+            try:
+                await trade_brain.record_trade({
+                    "wallet": WALLET,
+                    "bought": [{"mint": TOKEN, "amount": 60000.0}],
+                    "sold": [{"mint": trade_brain.SOL_MINT, "amount": 0.0688}],
+                })
+            finally:
+                trade_brain._dashboard_task = prev_dash
+        price_mock.assert_not_awaited()
+        reasons = [r.get("reason") for r in trade_brain.STATE.signal_journal_buffer]
+        self.assertIn("LOW_WHALE_CONVICTION", reasons)
 
 
 if __name__ == "__main__":

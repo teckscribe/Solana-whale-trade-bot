@@ -75,6 +75,7 @@ SPEC = [
     _s("MAX_DAILY_LOSS_PCT", "float", 5.0, min_val=0.5, max_val=50.0, group="Risk", help_="Daily portfolio drawdown circuit breaker percentage"),
     _s("MAX_SIGNAL_AGE_SECONDS", "float", 15.0, min_val=0.0, max_val=300.0, group="Risk", help_="Maximum age in seconds from on-chain blockTime to accept a buy signal (0 disables)"),
     _s("MIN_WHALE_SOL_VOLUME", "float", 1.0, min_val=0.01, max_val=1000.0, group="Filter", help_="Minimum whale swap volume in SOL for discovery"),
+    _s("MIN_WHALE_BUY_SOL", "float", 0.25, min_val=0.0, max_val=100.0, group="Filter", help_="Minimum SOL spent by a whitelisted whale on a single buy to copy-trade (0 disables; blocks tiny dust DCA clicks)"),
     _s("GMGN_MIN_WINRATE", "float", 45.0, min_val=0.0, max_val=100.0, group="Filter", help_="Minimum 7D win rate percentage for GMGN discovery"),
     _s("GMGN_MIN_TRADES", "int", 5, min_val=1, max_val=500, group="Filter", help_="Minimum 7D trade count for GMGN discovery"),
     _s("GMGN_MAX_TRADES_7D", "int", 200, min_val=5, max_val=2000, group="Filter", help_="Maximum 7D trade count for GMGN discovery (anti-sniper cap)"),

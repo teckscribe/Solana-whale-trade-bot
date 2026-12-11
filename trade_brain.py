@@ -73,6 +73,7 @@ MAX_ENTRIES_PER_TOKEN_24H = int(settings_manager.get("MAX_ENTRIES_PER_TOKEN_24H"
 MAX_ROUND_TRIP_LOSS_PCT = float(settings_manager.get("MAX_ROUND_TRIP_LOSS_PCT"))
 MAX_DAILY_LOSS_PCT = float(settings_manager.get("MAX_DAILY_LOSS_PCT"))
 MAX_SIGNAL_AGE_SECONDS = float(settings_manager.get("MAX_SIGNAL_AGE_SECONDS"))
+MIN_WHALE_BUY_SOL = float(settings_manager.get("MIN_WHALE_BUY_SOL") or 0.25)
 LIVE_EXECUTION_ENGINE = str(settings_manager.get("LIVE_EXECUTION_ENGINE") or "JUPITER").upper()
 JUPITER_BUY_SLIPPAGE_BPS = int(settings_manager.get("JUPITER_BUY_SLIPPAGE_BPS") or 200)
 
@@ -98,7 +99,7 @@ def _refresh_settings():
     global TRAILING_STOP_ENABLED, TRAILING_STOP_ACTIVATION_PCT, TRAILING_STOP_CALLBACK_PCT
     global WAVE_FILTER_ENABLED, WAVE_WINDOW_SECONDS, WAVE_MIN_WALLETS, WAVE_MAX_BUY_SOL
     global TOKEN_COOLDOWN_MINUTES, MAX_ENTRIES_PER_TOKEN_24H, MAX_ROUND_TRIP_LOSS_PCT, MAX_DAILY_LOSS_PCT, MAX_SIGNAL_AGE_SECONDS
-    global ATA_RENT_RECLAIMED, LIVE_EXECUTION_ENGINE, JUPITER_BUY_SLIPPAGE_BPS
+    global ATA_RENT_RECLAIMED, LIVE_EXECUTION_ENGINE, JUPITER_BUY_SLIPPAGE_BPS, MIN_WHALE_BUY_SOL
     try:
         TRADE_MODE = settings_manager.get("TRADE_MODE")
         ALLOCATION_PCT = float(settings_manager.get("ALLOCATION_PCT"))
@@ -131,6 +132,7 @@ def _refresh_settings():
         MAX_ROUND_TRIP_LOSS_PCT = float(settings_manager.get("MAX_ROUND_TRIP_LOSS_PCT"))
         MAX_DAILY_LOSS_PCT = float(settings_manager.get("MAX_DAILY_LOSS_PCT"))
         MAX_SIGNAL_AGE_SECONDS = float(settings_manager.get("MAX_SIGNAL_AGE_SECONDS"))
+        MIN_WHALE_BUY_SOL = float(settings_manager.get("MIN_WHALE_BUY_SOL") or 0.0)
         ATA_RENT_RECLAIMED = bool(settings_manager.get("ATA_RENT_RECLAIMED"))
         LIVE_EXECUTION_ENGINE = str(settings_manager.get("LIVE_EXECUTION_ENGINE") or "JUPITER").upper()
         JUPITER_BUY_SLIPPAGE_BPS = int(settings_manager.get("JUPITER_BUY_SLIPPAGE_BPS") or 200)
@@ -1637,9 +1639,13 @@ async def monitor_jupiter_live_position(
     last_price = trigger_ref
     max_profit = 0.0
     failed_api_calls = 0
-    stagnant_loops = 0
+    last_price_change_ts = _time.monotonic()
     loop_count = 0
     last_balance_check = 0.0
+    # Use actual on-chain entry cost basis for trailing-stop activation so a pullback after
+    # activation actually locks real net profit instead of exiting underwater on mid-vs-fill drift.
+    live_trailing_ref = max(entry_price, trigger_ref)
+    live_trailing_activation_pct = max(float(TRAILING_STOP_ACTIVATION_PCT), 10.0)
 
     while True:
         await asyncio.sleep(POLL_INTERVAL + random.uniform(0.05, 0.5))
@@ -1713,12 +1719,11 @@ async def monitor_jupiter_live_position(
                     exit_reason = "DEAD_TOKEN_API"
             else:
                 failed_api_calls = 0
-                if current_price == last_price:
-                    stagnant_loops += 1
-                    if stagnant_loops >= 120:
-                        exit_reason = "DEAD_VOLUME"
-                else:
-                    stagnant_loops = 0
+                if current_price != last_price:
+                    last_price_change_ts = _time.monotonic()
+                elif (_time.monotonic() - last_price_change_ts) >= 900.0 and current_price <= live_trailing_ref:
+                    # Wall-clock 15m of flat price AND not in profit (never dump a slow winner early)
+                    exit_reason = "DEAD_VOLUME"
                 last_price = current_price
 
                 pos = STATE.get_position(token)
@@ -1729,8 +1734,9 @@ async def monitor_jupiter_live_position(
                         TAKE_PROFIT_PCT,
                         STOP_LOSS_PCT,
                         trailing_stop_enabled=TRAILING_STOP_ENABLED,
-                        trailing_activation_pct=TRAILING_STOP_ACTIVATION_PCT,
+                        trailing_activation_pct=live_trailing_activation_pct,
                         trailing_callback_pct=TRAILING_STOP_CALLBACK_PCT,
+                        trailing_ref_price=live_trailing_ref,
                     )
                     max_profit = pos.max_profit
                     if should_exit:
@@ -2583,6 +2589,24 @@ async def record_trade(trade_data: dict):
             })
             continue
 
+        # Whale Conviction Filter: ignore tiny dust/micro-DCA buys (e.g. 0.04-0.10 SOL)
+        # Multi-whale consensus (2+ independent whales buying) counts as conviction even on smaller clips.
+        sold_items = trade_data.get("sold", []) or []
+        sold_sol_entries = [s for s in sold_items if s.get("mint") == SOL_MINT]
+        if MIN_WHALE_BUY_SOL > 0 and sold_sol_entries and not is_consensus:
+            whale_sol_spent = sum(float(s.get("amount") or 0.0) for s in sold_sol_entries)
+            if whale_sol_spent < MIN_WHALE_BUY_SOL:
+                log.info(
+                    f"Trade Rejected: Whale {wallet[:8]} spent only {whale_sol_spent:.4f} SOL "
+                    f"< MIN_WHALE_BUY_SOL ({MIN_WHALE_BUY_SOL:.2f} SOL) on {token_address[:8]} — skipping low-conviction dust buy."
+                )
+                STATE.record_signal_event({
+                    "wallet": wallet, "token_address": token_address,
+                    "decision": "REJECTED", "reason": "LOW_WHALE_CONVICTION",
+                    "whale_sol_spent": round(whale_sol_spent, 5),
+                })
+                continue
+
         # Wave / Seeder Attack Defense (FOMO Radar provenance algorithm for new entries)
         if WAVE_FILTER_ENABLED:
             sold_sol = next((s.get("amount", 0.0) for s in trade_data.get("sold", []) if s.get("mint") == SOL_MINT), 0.0)
@@ -2759,7 +2783,11 @@ async def record_trade(trade_data: dict):
                     lamports = int(sol_amount * 1_000_000_000)
                     
                 elif _is_live():
-                    real_balance_lamports = await get_sol_balance()
+                    # Fetch balance and SOL/USD price concurrently to cut live pre-trade latency
+                    real_balance_lamports, sol_price_for_caps = await asyncio.gather(
+                        get_sol_balance(),
+                        get_sol_price_usd(),
+                    )
 
                     # Always leave LIVE_FEE_RESERVE_SOL un-allocated so ALLOCATION_PCT
                     # (even at 100) can never spend the wallet down to a point where
@@ -2772,7 +2800,6 @@ async def record_trade(trade_data: dict):
                         log.warning("Insufficient real SOL balance for LIVE trade (after fee reserve).")
                         continue
 
-                    sol_price_for_caps = await get_sol_price_usd()
                     if sol_price_for_caps <= 0:
                         log.warning(f"Trade Rejected: SOL/USD price unavailable; cannot size {token_address[:8]}.")
                         continue
